@@ -28,6 +28,9 @@ tmp_dir = "tmp"
     "web/dist",
     "web/src",
     "web/scripts",
+    # Rust: no .go files, and target/ alone exhausts the file descriptors.
+    "gateway",
+    "bench",
   ]
   exclude_regex = ["_test\\.go"]
 

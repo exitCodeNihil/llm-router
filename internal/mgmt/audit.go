@@ -45,7 +45,7 @@ func with(base []string, more ...string) []string {
 }
 
 var deploymentAuditFields = []string{"provider_id", "model_name", "upstream_name", "api_flavor", "priority",
-	"catalog_model_id", "input_per_1m", "output_per_1m", "cached_input_per_1m", "context_tokens", "region", "timeout_ms"}
+	"catalog_model_id", "input_per_1m", "output_per_1m", "cached_input_per_1m", "context_tokens", "region", "timeout_ms", "weight"}
 
 // auditPolicy never names a field that holds a credential, an email address,
 // a person's name, free text (tags, descriptions, prompts, a Dockerfile) or a
@@ -77,6 +77,7 @@ var auditPolicy = map[string]detailPolicy{
 	"POST /api/deployments":        keep(deploymentAuditFields...),
 	"PATCH /api/deployments/{id}":  keep(with(deploymentAuditFields, "enabled")...),
 	"DELETE /api/deployments/{id}": noDetail,
+	"PUT /api/model-routing":       keep("model_name", "strategy", "failover", "max_attempts"),
 	"PUT /api/prices/{id...}":      keep("input_per_1m", "output_per_1m", "cached_input_per_1m"),
 	"POST /api/prices/sync":        noDetail,
 

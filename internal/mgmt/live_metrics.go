@@ -178,8 +178,10 @@ func (m *Server) listNodes(w http.ResponseWriter, r *http.Request) {
 		gw := nodeRow(nm)
 		groupID, _ := row["group_id"].(string)
 		gw["unserved_providers"] = []string{}
+		gw["ignores_routing"] = false
 		if m.GatewaySync != nil {
 			gw["unserved_providers"] = m.GatewaySync.UnservedProviders(groupID, nm.Schema)
+			gw["ignores_routing"] = m.GatewaySync.RoutingIgnored(groupID, nm.Schema)
 		}
 		for k, v := range map[string]any{"id": id, "name": name, "addr": "", "role": "gateway", "group": group,
 			"region": row["region"], "version_skew": skew, "rps": round1(live.NodeRPS(id)), "p50_ms": live.NodeP50[id],

@@ -129,6 +129,7 @@ func (g *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	}
 	dec := telemetryDecision(snap, id, reqID, tr)
 
+	deployments, rt := g.route(snap, areq.Model, deployments, areq.Stream)
 	release, ok, msg := g.reserve(snap, id, deployments[0], areq.Model, raw, areq.MaxTokens, false)
 	if !ok {
 		w.Header().Set("Retry-After", "1")
@@ -153,7 +154,7 @@ func (g *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	resp, chosen, attempts, err := tryDeployments(r.Context(), deployments, "/chat/completions", func(d *snapshot.Deployment) ([]byte, error) {
+	resp, chosen, attempts, err := tryInOrder(r.Context(), deployments, rt, areq.Stream, "/chat/completions", func(d *snapshot.Deployment) ([]byte, error) {
 		if d.APIFlavor == "anthropic" {
 			return passBody.upstreamBody(d.UpstreamName, false)
 		}

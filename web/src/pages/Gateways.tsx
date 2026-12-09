@@ -65,6 +65,19 @@ function UnservedBadge({ node }: { node: Node }) {
   );
 }
 
+const IGNORES_ROUTING_HELP =
+  "This gateway is older than 0.5 and ignores routing strategies and On error settings. It tries backends in list order until it is upgraded.";
+
+function IgnoresRoutingBadge() {
+  return (
+    <Tooltip content={IGNORES_ROUTING_HELP}>
+      <span tabIndex={0} role="group" aria-label={IGNORES_ROUTING_HELP} style={{ display: "inline-flex" }}>
+        <Badge variant="warning" label="ignores routing" />
+      </span>
+    </Tooltip>
+  );
+}
+
 const OLD_TOKEN_HELP =
   "This gateway joined with a join token that has since been replaced. It keeps working until it restarts or loses its session; after that it cannot join again. Give it the group's new token and restart it.";
 
@@ -107,6 +120,7 @@ function ClusterTable() {
             </HStack>
             {n.addr && <Code>{n.addr}</Code>}
             {!!n.unserved_providers?.length && <UnservedBadge node={n} />}
+            {n.ignores_routing && <IgnoresRoutingBadge />}
             {n.old_token && <OldTokenBadge />}
           </VStack>
         </HStack>

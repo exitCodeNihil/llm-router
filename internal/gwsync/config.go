@@ -19,7 +19,10 @@ import (
 // telemetry policy, which a schema 1 gateway can't use and so never receives.
 // Schema 3 adds entry hashes and a digest, so a gateway can take a change as
 // a delta (delta.go), and tells syncs which config the gateway runs on.
-const schemaVersion = 3
+// Schema 4 adds each deployment's tier and weight and the per-model routing
+// (strategy, failover, attempt cap), which an older gateway ignores, so it
+// keeps trying backends in list order.
+const schemaVersion = 4
 
 // Config is what a gateway runs on: the keys, users and teams its group
 // serves, the deployments they can reach in the group's routing order, and the
@@ -48,6 +51,16 @@ type Config struct {
 	Epoch    string `json:"epoch,omitempty"`
 	RestHash string `json:"rest_hash,omitempty"`
 	Digest   string `json:"digest,omitempty"`
+	// Schema 4: the non-default routing of the models this group is sent.
+	Routing map[string]Routing `json:"routing,omitempty"`
+}
+
+// Routing is how a gateway spreads one model's requests over its backends.
+// MaxAttempts is 0 for no cap.
+type Routing struct {
+	Strategy    string `json:"strategy"`
+	Failover    bool   `json:"failover"`
+	MaxAttempts int    `json:"max_attempts"`
 }
 
 // Telemetry is the capture policy (snapshot.Telemetry) plus Content: the
@@ -153,6 +166,9 @@ type Deployment struct {
 	InputPer1M       *float64 `json:"input_per_1m,omitempty"`
 	OutputPer1M      *float64 `json:"output_per_1m,omitempty"`
 	CachedInputPer1M *float64 `json:"cached_input_per_1m,omitempty"`
+	// Schema 4. Pointers so that tier 0 and weight 0 are still sent.
+	Tier   *int `json:"tier,omitempty"`
+	Weight *int `json:"weight,omitempty"`
 }
 
 type Price struct {
@@ -171,6 +187,9 @@ type built struct {
 	// unserved names the providers with models the group serves that this
 	// schema leaves out, sorted.
 	unserved []string
+	// ignoresRouting is set when the group's models carry routing that a
+	// schema before 4 would not be sent.
+	ignoresRouting bool
 }
 
 // buildConfig cuts the snapshot down to what group g's gateways serve. A group
@@ -278,18 +297,35 @@ func buildConfig(s *snapshot.Snapshot, g *snapshot.GatewayGroup, schema int) bui
 	sort.Strings(names)
 	providers := map[string]*snapshot.Provider{}
 	unserved := map[string]bool{}
+	routing := map[string]Routing{}
 	for _, name := range names {
-		for _, d := range routingOrder(s.DeploymentsByModel[name], g.Region, g.StrictRegion) {
+		sent := false
+		ordered := routingOrder(s.DeploymentsByModel[name], g.Region, g.StrictRegion)
+		tiers := tierOf(ordered, g.Region)
+		for i, d := range ordered {
 			if !servable(d.Provider, schema) {
 				unserved[d.Provider.Name] = true
 				continue
 			}
 			providers[d.Provider.ID] = d.Provider
-			c.Deployments = append(c.Deployments, Deployment{ID: d.ID, ProviderID: d.Provider.ID,
+			wd := Deployment{ID: d.ID, ProviderID: d.Provider.ID,
 				ModelName: d.ModelName, UpstreamName: d.UpstreamName, APIFlavor: d.APIFlavor, TimeoutMS: d.TimeoutMS,
 				CatalogModelID: d.CatalogModelID, InputPer1M: d.InputPer1M, OutputPer1M: d.OutputPer1M,
-				CachedInputPer1M: d.CachedInputPer1M})
+				CachedInputPer1M: d.CachedInputPer1M}
+			if schema >= 4 {
+				tier, weight := tiers[i], d.Weight
+				wd.Tier, wd.Weight = &tier, &weight
+			}
+			c.Deployments = append(c.Deployments, wd)
+			sent = true
 		}
+		if r, ok := s.Routing[name]; ok && sent && !r.IsDefault() {
+			routing[name] = Routing{Strategy: r.Strategy, Failover: r.Failover, MaxAttempts: r.MaxAttempts}
+		}
+	}
+	b.ignoresRouting = len(routing) > 0
+	if schema >= 4 && len(routing) > 0 {
+		c.Routing = routing
 	}
 	for _, p := range providers {
 		wp := Provider{ID: p.ID, Name: p.Name, Type: p.Type, BaseURL: p.BaseURL,
@@ -472,6 +508,22 @@ func routingOrder(ds []*snapshot.Deployment, region string, strict bool) []*snap
 		}
 	}
 	return out
+}
+
+// tierOf numbers the backends of one model, given in the group's routing
+// order: tiers count up from 0 and change where the priority does, and with a
+// region the group's own backends come before all others whatever their
+// priority. The order is already by tier, so a change of key starts the next.
+func tierOf(ds []*snapshot.Deployment, region string) []int {
+	tiers := make([]int, len(ds))
+	for i := 1; i < len(ds); i++ {
+		tiers[i] = tiers[i-1]
+		local := func(d *snapshot.Deployment) bool { return region != "" && d.Region == region }
+		if local(ds[i]) != local(ds[i-1]) || ds[i].Priority != ds[i-1].Priority {
+			tiers[i]++
+		}
+	}
+	return tiers
 }
 
 // reachable reports whether a caller could ever be routed to the model name. A

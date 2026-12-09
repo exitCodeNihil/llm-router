@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwapOption;
 use bytes::Bytes;
+use fastrand::Rng;
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
@@ -30,7 +31,9 @@ use serde_json::value::RawValue;
 
 use crate::body::{Body, InFlight, Sse};
 use crate::config::{AuthMode, Config, Deployment, Flavor, Key};
+use crate::health::Busy;
 use crate::metrics::{self, Attempt, Route};
+use crate::routing::{self, Order, Routing, Strategy};
 use crate::telemetry::{self, Trace};
 use crate::translate::{self, BadRequest, SseTransform};
 use crate::upstream::{self, BuildError, Inbound};
@@ -422,15 +425,15 @@ fn bad_body(key: &Key, r: Response<Body>) -> Response<Body> {
 fn admit(
     cfg: &Arc<Config>,
     key: &Arc<Key>,
-    resolved: Option<&crate::config::Resolved>,
+    first: Option<&Arc<Deployment>>,
     p: &Parsed,
     body: &[u8],
     output: bool,
     rq: &Rq,
 ) -> Result<limits::Reservation, Response<Body>> {
-    // Priced as the first deployment in routing order would bill it; a
-    // model that resolves to nothing costs nothing.
-    let expected = match resolved.and_then(|r| r.deployments.first()) {
+    // Priced as the deployment tried first would bill it; a model that
+    // resolves to nothing costs nothing.
+    let expected = match first {
         Some(d) if limits::budgeted(key) => crate::usage::expected_cost(cfg, d, body, max_tokens(body), output),
         _ => 0.0,
     };
@@ -698,13 +701,14 @@ async fn proxy_openai(
         return bad_body(&key, r);
     }
     let resolved = cfg.resolve(&p.model);
-    let held = match admit(&cfg, &key, resolved.as_ref(), &p, &body, path != "/embeddings", &rq) {
+    let order = resolved.as_ref().map(|r| order_for(r, p.stream));
+    let held = match admit(&cfg, &key, order.as_ref().and_then(Order::first), &p, &body, path != "/embeddings", &rq) {
         Ok(held) => held,
         Err(r) => return r,
     };
     let mut em = emit(&cfg, &key, p.model.clone(), p.stream, &rq);
     em.budget = held;
-    let Some(resolved) = resolved else {
+    let (Some(resolved), Some(order)) = (resolved.as_ref(), order) else {
         if !key.model_allowed(&[&p.model]) {
             return refuse_oai(em, "model_not_allowed");
         }
@@ -714,13 +718,13 @@ async fn proxy_openai(
         return refuse_oai(em, "model_not_allowed");
     }
     let inject = p.stream && !p.include_usage;
-    let outcome = try_deployments(&resolved.deployments, path, &inbound, |d| match d.flavor {
+    let outcome = try_deployments(&order, resolved.routing, p.stream, path, &inbound, |d| match d.flavor {
         Flavor::Anthropic => translate::oai_req_to_anth(&body, &d.upstream_name).map(Bytes::from),
         Flavor::OpenAI => Ok(splice(&body, &p, &d.upstream_name, inject)),
     })
     .await;
-    let (resp, dep, attempts) = match outcome {
-        Outcome::Served { resp, dep, attempts } => (resp, dep, attempts),
+    let (resp, dep, attempts, busy) = match outcome {
+        Outcome::Served { resp, dep, attempts, busy } => (resp, dep, attempts, busy),
         Outcome::BadBody(m) => return oai_error(StatusCode::BAD_REQUEST, "invalid_request_error", "invalid_body", &m),
         Outcome::Failed { attempts, build } => {
             em.attempts = attempts;
@@ -761,14 +765,17 @@ async fn proxy_openai(
     match (dep.flavor, sse) {
         (Flavor::Anthropic, true) => {
             let t = translate::AnthToOaiStream::new(&p.model, &em.request_id).capturing(capture);
-            stream(out, resp, Box::new(t), em)
+            stream(out, resp, Box::new(t), em, busy)
         }
         (Flavor::OpenAI, true) => {
-            stream(out, resp, Box::new(translate::OaiPassthrough::new(inject).capturing(capture)), em)
+            stream(out, resp, Box::new(translate::OaiPassthrough::new(inject).capturing(capture)), em, busy)
         }
         (flavor, false) => {
             let ct = resp.headers().get(header::CONTENT_TYPE).cloned();
-            let bytes = match collect(resp).await {
+            let bytes = collect(resp).await;
+            // the upstream call is over once its body is read
+            drop(busy);
+            let bytes = match bytes {
                 Ok(b) => b,
                 Err(r) => return r,
             };
@@ -824,7 +831,8 @@ async fn proxy_anthropic(
         return bad("model is required");
     }
     let resolved = cfg.resolve(&p.model);
-    let held = match admit(&cfg, &key, resolved.as_ref(), &p, &body, true, &rq) {
+    let order = resolved.as_ref().map(|r| order_for(r, p.stream));
+    let held = match admit(&cfg, &key, order.as_ref().and_then(Order::first), &p, &body, true, &rq) {
         Ok(held) => held,
         Err(r) => return r,
     };
@@ -835,22 +843,23 @@ async fn proxy_anthropic(
         em.send(404, code, Default::default(), 0);
         anth_error(StatusCode::NOT_FOUND, "not_found_error", &format!("model {} {why}", p.model))
     };
-    let Some(resolved) = resolved else {
+    let (Some(resolved), Some(order)) = (resolved.as_ref(), order) else {
         let code = if key.model_allowed(&[&p.model]) { "model_not_found" } else { "model_not_allowed" };
         return refuse(em, code);
     };
     if !key.model_allowed(&[&p.model, &resolved.alias]) {
         return refuse(em, "model_not_allowed");
     }
-    let outcome = try_deployments(&resolved.deployments, "/chat/completions", &inbound, |d| match d.flavor {
+    let path = "/chat/completions";
+    let outcome = try_deployments(&order, resolved.routing, p.stream, path, &inbound, |d| match d.flavor {
         // Anthropic to Anthropic: the body passes through with only the model
         // swapped, keeping thinking, cache_control and tool streaming intact.
         Flavor::Anthropic => Ok(splice(&body, &p, &d.upstream_name, false)),
         Flavor::OpenAI => translate::anth_req_to_oai(&body, &d.upstream_name).map(Bytes::from),
     })
     .await;
-    let (resp, dep, attempts) = match outcome {
-        Outcome::Served { resp, dep, attempts } => (resp, dep, attempts),
+    let (resp, dep, attempts, busy) = match outcome {
+        Outcome::Served { resp, dep, attempts, busy } => (resp, dep, attempts, busy),
         Outcome::BadBody(m) => return anth_error(StatusCode::BAD_REQUEST, "invalid_request_error", &m),
         Outcome::Failed { attempts, build } => {
             em.attempts = attempts;
@@ -888,6 +897,7 @@ async fn proxy_anthropic(
     if status != StatusCode::OK {
         // the upstream's error, in Anthropic's shape
         let bytes = collect(resp).await.unwrap_or_default();
+        drop(busy);
         let msg = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]).trim().to_string();
         em.send(status.as_u16(), upstream_error_code(status), Default::default(), 0);
         let mut r = anth_error(status, "api_error", &msg);
@@ -898,15 +908,17 @@ async fn proxy_anthropic(
     }
     match (dep.flavor, p.stream) {
         (Flavor::Anthropic, true) => {
-            stream(out, resp, Box::new(translate::AnthPassthrough::new().capturing(capture)), em)
+            stream(out, resp, Box::new(translate::AnthPassthrough::new().capturing(capture)), em, busy)
         }
         (Flavor::OpenAI, true) => {
             let t = translate::OaiToAnthStream::new(&p.model, &em.request_id).capturing(capture);
-            stream(out, resp, Box::new(t), em)
+            stream(out, resp, Box::new(t), em, busy)
         }
         (flavor, false) => {
             let ct = resp.headers().get(header::CONTENT_TYPE).cloned();
-            let bytes = match collect(resp).await {
+            let bytes = collect(resp).await;
+            drop(busy);
+            let bytes = match bytes {
                 Ok(b) => b,
                 Err(r) => return r,
             };
@@ -944,11 +956,17 @@ fn refuse_oai(em: Emit, code: &'static str) -> Response<Body> {
     oai_error(StatusCode::NOT_FOUND, "invalid_request_error", code, &msg)
 }
 
-fn stream(out: Response<Body>, resp: Response<Incoming>, t: Box<dyn SseTransform>, em: Emit) -> Response<Body> {
+fn stream(
+    out: Response<Body>,
+    resp: Response<Incoming>,
+    t: Box<dyn SseTransform>,
+    em: Emit,
+    busy: Busy,
+) -> Response<Body> {
     let (mut parts, _) = out.into_parts();
     parts.headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
     parts.headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    Response::from_parts(parts, Body::sse(Sse::new(resp.into_body(), t, em)))
+    Response::from_parts(parts, Body::sse(Sse::new(resp.into_body(), t, em, busy)))
 }
 
 fn body_response(out: Response<Body>, body: Body) -> Response<Body> {
@@ -1022,6 +1040,8 @@ enum Outcome {
         resp: Response<Incoming>,
         dep: Arc<Deployment>,
         attempts: i64,
+        /// The attempt's in-flight count, held until its body is done.
+        busy: Busy,
     },
     /// Every deployment failed; `build` is set when none could even be asked.
     Failed {
@@ -1031,20 +1051,27 @@ enum Outcome {
     BadBody(String),
 }
 
-/// Try each deployment in routing order, those cooling down last, failing over
-/// on connect errors, timeouts, 429 and 5xx, before any byte reaches the client.
+/// The order a request tries its model's deployments in.
+fn order_for(r: &crate::config::Resolved, stream: bool) -> Order<'_, Arc<Deployment>> {
+    // The base order draws nothing: no need to seed from the thread's RNG.
+    let mut rng = if r.routing.strategy == Strategy::Cheapest { Rng::with_seed(0) } else { Rng::new() };
+    routing::order(&r.deployments, r.routing, stream, now_ms(), &mut rng)
+}
+
+/// Try each deployment in `order`, failing over on connect errors, timeouts,
+/// 429 and 5xx, before any byte reaches the client, for as many upstream
+/// attempts as `routing` allows. A deployment the request can't be built for
+/// is skipped without using one.
 async fn try_deployments(
-    deployments: &[Arc<Deployment>],
+    order: &Order<'_, Arc<Deployment>>,
+    routing: Routing,
+    stream: bool,
     path: &str,
     inbound: &Inbound,
     build: impl Fn(&Deployment) -> Result<Bytes, BadRequest>,
 ) -> Outcome {
-    let now = now_ms();
-    let order: Vec<&Arc<Deployment>> = deployments
-        .iter()
-        .filter(|d| !d.health.cooling(now))
-        .chain(deployments.iter().filter(|d| d.health.cooling(now)))
-        .collect();
+    let allowed = routing.allowed();
+    let mut sent = 0;
     let mut attempts = 0;
     let mut last_build = None;
     let mut reached = false;
@@ -1083,27 +1110,44 @@ async fn try_deployments(
         };
         *req.headers_mut() = headers;
         reached = true;
+        sent += 1;
+        // The last one there is, or the last one allowed: its answer is the
+        // client's, and nothing is tried after it.
+        let last = i == order.len() - 1 || sent >= allowed;
+        // Dropped with the attempt, unless its response goes to the client.
+        let busy = d.health.busy();
+        let start = Instant::now();
         let resp = match tokio::time::timeout(d.timeout, upstream_client().request(req)).await {
             Err(_) => {
                 d.health.fail(None);
                 metrics::attempt(Attempt::Timeout);
+                if last {
+                    break;
+                }
                 continue;
             }
             Ok(Err(_)) => {
                 d.health.fail(None);
                 metrics::attempt(Attempt::Error);
+                if last {
+                    break;
+                }
                 continue;
             }
             Ok(Ok(r)) => r,
         };
         let s = resp.status().as_u16();
+        if s < 400 {
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            d.health.sample(stream, ms, now_ms());
+        }
         if s == 429 || s >= 500 {
             // A pass-through 429 is the caller's own plan limit, not a sick
             // upstream: cooling the shared row would mark it down for everyone.
             if s >= 500 || d.provider.auth_mode != AuthMode::OAuthPassthrough {
                 d.health.fail(retry_after(resp.headers()));
             }
-            if i < order.len() - 1 {
+            if !last {
                 metrics::attempt(Attempt::Retryable);
                 continue;
             }
@@ -1111,7 +1155,7 @@ async fn try_deployments(
             d.health.ok();
         }
         metrics::attempt(Attempt::Ok);
-        return Outcome::Served { resp, dep: (*d).clone(), attempts };
+        return Outcome::Served { resp, dep: d.clone(), attempts, busy };
     }
     Outcome::Failed { attempts, build: if reached { None } else { last_build } }
 }

@@ -8,10 +8,12 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"math/rand/v2"
 	"net/http"
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -84,6 +86,7 @@ func (g *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	// telemetry export decision computed once, now that identity is known
 	dec := telemetryDecision(snap, id, reqID, tr)
 
+	deployments, rt := g.route(snap, body.Model, deployments, body.Stream)
 	release, ok, msg := g.reserve(snap, id, deployments[0], body.Model, raw, maxTokensOf(body.fields),
 		strings.HasSuffix(r.URL.Path, "/embeddings"))
 	if !ok {
@@ -95,7 +98,7 @@ func (g *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	defer release()
 
-	resp, chosen, attempts, err := tryDeployments(r.Context(), deployments, r.URL.Path[len("/v1"):], func(d *snapshot.Deployment) ([]byte, error) {
+	resp, chosen, attempts, err := tryInOrder(r.Context(), deployments, rt, body.Stream, r.URL.Path[len("/v1"):], func(d *snapshot.Deployment) ([]byte, error) {
 		if d.APIFlavor == "anthropic" {
 			return oaiToAnthBody(body, d.UpstreamName)
 		}
@@ -361,18 +364,25 @@ func setRoutingHeaders(w http.ResponseWriter, reqID string,
 // when a deployment sets no timeout_ms of its own.
 const defaultUpstreamTimeout = 10 * time.Minute
 
-// tryDeployments tries each deployment in priority order, failing over on
-// connect errors, timeouts, 429, and 5xx. Retries happen only before any byte
-// reaches the client. Returns (nil, nil, nil) when every deployment failed, and
-// a non-nil error only for unrecoverable request-build failures or a dead client.
-func tryDeployments(ctx context.Context, deployments []*snapshot.Deployment, upstreamPath string,
-	buildBody func(*snapshot.Deployment) ([]byte, error)) (*http.Response, *snapshot.Deployment, int, error) {
-	deployments = orderByHealth(deployments, time.Now())
+// tryInOrder tries the deployments in the order given, failing over on connect
+// errors, timeouts, 429, and 5xx. Retries happen only before any byte reaches
+// the client. rt caps the upstream attempts; a deployment skipped because the
+// request can't be built for it doesn't count. Returns (nil, nil, nil) when
+// every deployment failed, and a non-nil error only for unrecoverable
+// request-build failures or a dead client.
+func tryInOrder(ctx context.Context, deployments []*snapshot.Deployment, rt snapshot.Routing, stream bool,
+	upstreamPath string, buildBody func(*snapshot.Deployment) ([]byte, error)) (*http.Response, *snapshot.Deployment, int, error) {
+	allowed := 0 // no cap
+	if !rt.Failover {
+		allowed = 1
+	} else if rt.MaxAttempts > 0 {
+		allowed = rt.MaxAttempts
+	}
 	// Kept so a request that never reached any upstream can say why, instead of
 	// reporting the generic "all deployments failed".
 	var lastBuildErr error
 	reached := false
-	attempts := 0
+	attempts, sent := 0, 0
 	for i, d := range deployments {
 		attempts++
 		// Before the body: an /embeddings body isn't a chat request, so translating
@@ -402,28 +412,43 @@ func tryDeployments(ctx context.Context, deployments []*snapshot.Deployment, ups
 			continue
 		}
 		reached = true
+		sent++
+		// The last attempt allowed answers the client whatever it says, like the
+		// last deployment in the list.
+		final := i == len(deployments)-1 || (allowed > 0 && sent >= allowed)
+		st := backends.get(d.ID)
+		st.inFlight.Add(1)
+		sentAt := time.Now()
 		res, err := provider.Client.Do(req)
 		if timedOut := !timer.Stop(); err != nil || timedOut {
 			cancel()
 			if res != nil {
 				res.Body.Close()
 			}
+			st.inFlight.Add(-1)
 			if ctx.Err() != nil {
 				return nil, nil, attempts, ctx.Err()
 			}
 			upstreamHealth.fail(d.ID, 0, time.Now())
 			slog.Warn("upstream failed", "provider", d.Provider.Name, "deployment", d.UpstreamName,
 				"timed_out", timedOut, "err", err)
+			if final {
+				break
+			}
 			continue
 		}
-		res.Body = cancelOnClose{res.Body, cancel}
+		if res.StatusCode < 400 {
+			now := time.Now()
+			st.observe(stream, now.Sub(sentAt), now)
+		}
+		res.Body = &attemptBody{ReadCloser: res.Body, cancel: cancel, st: st}
 		if res.StatusCode == http.StatusTooManyRequests || res.StatusCode >= 500 {
 			// A pass-through 429 is the caller's own plan quota, not a sick backend:
 			// cooling the shared row would mark it down for every other subscriber.
 			if res.StatusCode >= 500 || d.Provider.AuthMode != "oauth_passthrough" {
 				upstreamHealth.fail(d.ID, retryAfter(res), time.Now())
 			}
-			if i < len(deployments)-1 {
+			if !final {
 				res.Body.Close()
 				slog.Warn("upstream returned retryable status; failing over",
 					"provider", d.Provider.Name, "deployment", d.UpstreamName, "status", res.StatusCode)
@@ -440,16 +465,35 @@ func tryDeployments(ctx context.Context, deployments []*snapshot.Deployment, ups
 	return nil, nil, attempts, lastBuildErr
 }
 
-// cancelOnClose releases a request's context once its body is done.
-type cancelOnClose struct {
+// attemptBody takes an upstream attempt off its backend's in-flight count,
+// exactly once, when its body is read to the end or closed, whichever comes
+// first. Closing also releases the request's context.
+type attemptBody struct {
 	io.ReadCloser
 	cancel context.CancelFunc
+	st     *backendStats
+	done   atomic.Bool
 }
 
-func (c cancelOnClose) Close() error {
-	err := c.ReadCloser.Close()
-	c.cancel()
+func (b *attemptBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil {
+		b.release()
+	}
+	return n, err
+}
+
+func (b *attemptBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.cancel()
+	b.release()
 	return err
+}
+
+func (b *attemptBody) release() {
+	if b.done.CompareAndSwap(false, true) {
+		b.st.inFlight.Add(-1)
+	}
 }
 
 // forwardRetryAfter passes the upstream's Retry-After on with a 429 or 503 the
@@ -481,19 +525,36 @@ func forwardRateLimits(w http.ResponseWriter, resp *http.Response) {
 // orderByHealth keeps priority order but moves deployments in cooldown to the
 // back, so they are only reached when everything healthier has failed —
 // which is also how a recovered upstream gets probed again.
-func orderByHealth(ds []*snapshot.Deployment, now time.Time) []*snapshot.Deployment {
+func (h *health) orderByHealth(ds []*snapshot.Deployment, now time.Time) []*snapshot.Deployment {
+	// Copied only once something is cooling: the usual request allocates nothing.
 	var healthy, cooling []*snapshot.Deployment
-	for _, d := range ds {
-		if upstreamHealth.cooling(d.ID, now) {
+	for i, d := range ds {
+		if h.cooling(d.ID, now) {
+			if healthy == nil {
+				healthy = make([]*snapshot.Deployment, i, len(ds))
+				copy(healthy, ds[:i])
+			}
 			cooling = append(cooling, d)
-		} else {
+		} else if healthy != nil {
 			healthy = append(healthy, d)
 		}
 	}
-	if len(cooling) == 0 {
+	if healthy == nil {
 		return ds
 	}
 	return append(healthy, cooling...)
+}
+
+// route orders a request's deployments once: the budget reservation is priced
+// from the first, and the attempts follow the same order.
+func (g *Server) route(snap *snapshot.Snapshot, requested string, ds []*snapshot.Deployment,
+	stream bool) ([]*snapshot.Deployment, snapshot.Routing) {
+	forgetRemoved(g.Snapshots, snap)
+	rt := snapshot.DefaultRouting
+	if len(snap.Routing) > 0 {
+		rt = snap.RoutingFor(requested)
+	}
+	return order(ds, rt, stream, time.Now(), rand.IntN, upstreamHealth, backends), rt
 }
 
 // streamSSE copies the upstream SSE stream to the client, extracting token

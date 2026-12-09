@@ -37,6 +37,7 @@ func (b *Builder) Build(ctx context.Context) (*Snapshot, error) {
 		TeamsByID:          map[string]*Team{},
 		DeploymentsByModel: map[string][]*Deployment{},
 		Prices:             map[string]Price{},
+		Routing:            map[string]Routing{},
 		Spend:              map[string]Spend{},
 		GatewayGroups:      map[string]*GatewayGroup{},
 	}
@@ -220,7 +221,7 @@ func (b *Builder) Build(ctx context.Context) (*Snapshot, error) {
 
 	rows, err = b.Pool.Query(ctx, `
 		SELECT id, provider_id, model_name, upstream_name, api_flavor, priority, catalog_model_id, input_per_1m, output_per_1m, cached_input_per_1m,
-		       region, timeout_ms
+		       region, timeout_ms, weight
 		FROM model_deployments WHERE enabled`)
 	if err != nil {
 		return nil, err
@@ -230,7 +231,7 @@ func (b *Builder) Build(ctx context.Context) (*Snapshot, error) {
 		var providerID string
 		var catalogID *string
 		if err := rows.Scan(&d.ID, &providerID, &d.ModelName, &d.UpstreamName, &d.APIFlavor, &d.Priority,
-			&catalogID, &d.InputPer1M, &d.OutputPer1M, &d.CachedInputPer1M, &d.Region, &d.TimeoutMS); err != nil {
+			&catalogID, &d.InputPer1M, &d.OutputPer1M, &d.CachedInputPer1M, &d.Region, &d.TimeoutMS, &d.Weight); err != nil {
 			return nil, err
 		}
 		d.CatalogModelID = deref(catalogID)
@@ -260,6 +261,23 @@ func (b *Builder) Build(ctx context.Context) (*Snapshot, error) {
 			return nil, err
 		}
 		s.Prices[id] = p
+	}
+	if rows.Err() != nil {
+		return nil, rows.Err()
+	}
+	rows, err = b.Pool.Query(ctx, `SELECT model_name, strategy, failover, coalesce(max_attempts, 0) FROM model_routing`)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var name string
+		var r Routing
+		if err := rows.Scan(&name, &r.Strategy, &r.Failover, &r.MaxAttempts); err != nil {
+			return nil, err
+		}
+		if len(s.DeploymentsByModel[name]) > 0 {
+			s.Routing[name] = r
+		}
 	}
 	if rows.Err() != nil {
 		return nil, rows.Err()

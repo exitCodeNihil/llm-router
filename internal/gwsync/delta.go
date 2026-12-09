@@ -48,13 +48,14 @@ type EmailChanges struct {
 // Rest is everything in a config that is not a key, user, team or email. It
 // is small and replaced whole.
 type Rest struct {
-	Group       Group            `json:"group"`
-	Providers   []Provider       `json:"providers"`
-	Deployments []Deployment     `json:"deployments"`
-	Prices      map[string]Price `json:"prices"`
-	Issuers     []Issuer         `json:"issuers,omitempty"`
-	Telemetry   *Telemetry       `json:"telemetry,omitempty"`
-	RestHash    string           `json:"rest_hash"`
+	Group       Group              `json:"group"`
+	Providers   []Provider         `json:"providers"`
+	Deployments []Deployment       `json:"deployments"`
+	Prices      map[string]Price   `json:"prices"`
+	Issuers     []Issuer           `json:"issuers,omitempty"`
+	Telemetry   *Telemetry         `json:"telemetry,omitempty"`
+	Routing     map[string]Routing `json:"routing,omitempty"`
+	RestHash    string             `json:"rest_hash"`
 }
 
 // entryHash is an entry's content hash: of its JSON without H.
@@ -122,7 +123,7 @@ func seal(c *Config, epoch string) {
 
 func rest(c *Config) Rest {
 	return Rest{Group: c.Group, Providers: c.Providers, Deployments: c.Deployments, Prices: c.Prices,
-		Issuers: c.Issuers, Telemetry: c.Telemetry, RestHash: c.RestHash}
+		Issuers: c.Issuers, Telemetry: c.Telemetry, Routing: c.Routing, RestHash: c.RestHash}
 }
 
 // tracker remembers, for one group and schema, at which version each entry

@@ -71,9 +71,11 @@ const MAX_CLOCK_SKEW_MS: i64 = 5 * 60_000;
 /// The control-plane replicas whose limits cursor a sync names: the ones
 /// that answered most recently.
 const MAX_CURSORS: usize = 8;
-/// How often a gateway that joined with the schema before its own asks the
-/// control plane for its own again.
+/// How often a gateway that joined with a schema older than its own asks the
+/// control plane for a newer one again.
 const UPGRADE_EVERY: Duration = Duration::from_secs(600);
+/// The oldest schema a join falls back to.
+const OLDEST_SCHEMA: i64 = 2;
 /// The least time between two joins made because the control plane answered
 /// a schema 3 session with an older config: replicas of two versions behind
 /// one address would otherwise have the gateway join on every poll.
@@ -123,8 +125,8 @@ pub struct ControlPlane {
     /// delta that did not apply, and for a saved config that cannot say
     /// which one it is.
     refetch: AtomicBool,
-    /// The wire schema this session was joined with: SCHEMA, or the one
-    /// before it against a control plane that has not been upgraded yet.
+    /// The wire schema this session was joined with: SCHEMA, or an older one
+    /// against a control plane that has not been upgraded yet.
     schema: AtomicI64,
     older_warned: AtomicBool,
     /// The config held is the saved one, not yet replaced or confirmed.
@@ -302,29 +304,41 @@ impl ControlPlane {
         }
     }
 
-    /// Join with this gateway's schema, or with the one before it when the
-    /// control plane says it is older: such a session has no config deltas
-    /// and none of the newer fields, as before them.
+    /// Join with this gateway's schema, or the newest older one the control
+    /// plane knows: such a session has none of the newer fields, as before
+    /// them (before schema 3, no config deltas either).
     async fn join(&self) -> Result<(), String> {
-        let (j, schema) = match self.join_as(SCHEMA, false).await {
-            Ok(j) => (j, SCHEMA),
-            Err(JoinError::Older(why)) => {
-                if !self.older_warned.swap(true, Ordering::Relaxed) {
-                    log_warn!(
-                        "the control plane does not know config schema {SCHEMA} ({why}); joining with schema {}: no config deltas until it is upgraded, which is looked for every {}s",
-                        SCHEMA - 1,
-                        self.upgrade_every.as_secs()
-                    );
-                }
-                match self.join_as(SCHEMA - 1, false).await {
-                    Ok(j) => (j, SCHEMA - 1),
-                    Err(JoinError::Older(e) | JoinError::Other(e)) => return Err(e),
-                }
-            }
-            Err(JoinError::Other(e)) => return Err(e),
+        let (j, schema, why) = match self.join_newest(OLDEST_SCHEMA, false).await {
+            Ok(v) => v,
+            Err(JoinError::Older(e) | JoinError::Other(e)) => return Err(e),
         };
+        if schema < SCHEMA && !self.older_warned.swap(true, Ordering::Relaxed) {
+            log_warn!(
+                "the control plane does not know config schema {SCHEMA} ({}); joined with schema {schema}{} until it is upgraded, which is looked for every {}s",
+                why.unwrap_or_default(),
+                if schema < 3 { ", without config deltas," } else { "" },
+                self.upgrade_every.as_secs()
+            );
+        }
         self.joined(&j, schema);
         Ok(())
+    }
+
+    /// Join with the newest schema the control plane takes, from SCHEMA down
+    /// to `oldest`, with the reason it gave for refusing SCHEMA.
+    async fn join_newest(&self, oldest: i64, probe: bool) -> Result<(Joined, i64, Option<String>), JoinError> {
+        let mut why = None;
+        let mut schema = SCHEMA;
+        loop {
+            match self.join_as(schema, probe).await {
+                Ok(j) => return Ok((j, schema, why)),
+                Err(JoinError::Older(e)) if schema > oldest => {
+                    why.get_or_insert(e);
+                    schema -= 1;
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// A join succeeded, asked for with `schema`: this gateway is a new
@@ -347,20 +361,22 @@ impl ControlPlane {
     }
 
     /// On a session joined with an older schema: ask the control plane for
-    /// this gateway's own again, in case it was upgraded since. A join that
-    /// succeeds replaces the session; any other answer leaves the one in use
-    /// as it is. True when the session was replaced.
+    /// a newer one, this gateway's own first, in case it was upgraded since.
+    /// A join that succeeds replaces the session; any other answer leaves the
+    /// one in use as it is. True when the session was replaced.
     async fn try_upgrade(&self) -> bool {
         let _guard = self.join_lock.lock().await;
-        if self.schema.load(Ordering::Relaxed) >= SCHEMA {
+        let current = self.schema.load(Ordering::Relaxed);
+        if current >= SCHEMA {
             return false;
         }
-        match self.join_as(SCHEMA, true).await {
-            Ok(j) => {
-                log_info!("the control plane now knows config schema {SCHEMA}");
-                self.joined(&j, SCHEMA);
-                // The config held came without an epoch or a digest: fetch
-                // it in full once, so later changes can come as deltas.
+        match self.join_newest(current + 1, true).await {
+            Ok((j, schema, _)) => {
+                log_info!("the control plane now knows config schema {schema}");
+                self.joined(&j, schema);
+                // The config held lacks what the newer schema adds, and
+                // before schema 3 an epoch and a digest: fetch it in full
+                // once, so later changes can come as deltas.
                 self.refetch.store(true, Ordering::Relaxed);
                 true
             }
@@ -608,8 +624,8 @@ impl ControlPlane {
         let ids: std::collections::HashSet<&str> = cfg
             .models
             .values()
-            .chain(cfg.patterns.iter().map(|(_, d)| d))
-            .flat_map(|ds| ds.iter().map(|d| d.id.as_str()))
+            .chain(cfg.patterns.iter().map(|(_, m)| m))
+            .flat_map(|m| m.deployments.iter().map(|d| d.id.as_str()))
             .collect();
         health::retain(&ids);
         metrics::CONFIG_VERSION.store(cfg.version, Ordering::Relaxed);
@@ -757,7 +773,8 @@ impl ControlPlane {
             return false;
         }
         *last = Some(Instant::now());
-        log_warn!("the control plane answered a schema {SCHEMA} session with an older config: joining again");
+        let schema = self.schema.load(Ordering::Relaxed);
+        log_warn!("the control plane answered a schema {schema} session with an older config: joining again");
         self.rejoin(generation).await;
         true
     }
@@ -1481,7 +1498,11 @@ fn receive(held: Option<Held>, gzip: bool, body: Bytes, schema: i64, uncondition
     // with its config. That is no new epoch. Its config is judged by version
     // alone: an older one is not taken (it would bring back what was since
     // removed), the same one confirms the config held.
-    let older = schema >= 3 && (wire.schema < 3 || wire.epoch.is_empty());
+    //
+    // The same goes for a control plane one schema behind the session (a
+    // replica not yet upgraded): its config lacks what the session's schema
+    // added, so taking it is followed by joining again.
+    let older = schema >= 3 && (wire.schema < schema || wire.epoch.is_empty());
     if schema >= 3
         && let Some(h) = &held
         && (older || wire.epoch == h.epoch)
@@ -1839,9 +1860,15 @@ mod tests {
 
     /// A full schema 3 config as the control plane sends it: epoch "e1", the
     /// keys of `wire_config`, each entry with its hash, and the digest.
+    /// A config with an epoch and a digest (schema 3 on), as a control plane
+    /// on this gateway's schema sends it.
     fn config3(version: i64) -> serde_json::Value {
+        config_on(SCHEMA, version)
+    }
+
+    fn config_on(schema: i64, version: i64) -> serde_json::Value {
         delta::tests::sealed(serde_json::json!({
-            "schema": 3, "version": version, "epoch": "e1", "rest_hash": "r1",
+            "schema": schema, "version": version, "epoch": "e1", "rest_hash": "r1",
             "group": {"id": "g1", "name": "group"},
             "keys": [
                 {"hash": "11".repeat(32), "id": "cp-budgeted", "budget_usd": 1.0, "h": "k1"},
@@ -3170,7 +3197,7 @@ mod tests {
         let (st, running, _) = running(&url, None);
         until("it serves", || st.is_ready()).await;
         until("it polls by name", || mock.polls.lock().unwrap().len() >= 2).await;
-        assert_eq!(*mock.join_schemas.lock().unwrap(), [3, 2]);
+        assert_eq!(*mock.join_schemas.lock().unwrap(), [4, 3, 2]);
         assert_eq!(mock.polls.lock().unwrap()[..2], [None, Some("\"v3\"".to_string())]);
         assert!(mock.digests.lock().unwrap().iter().all(|d| d.is_none()), "no digest before schema 3");
         assert_eq!(key_ids(&st.config.load_full().unwrap()), ["cp-budgeted", "cp-free"]);
@@ -3182,11 +3209,12 @@ mod tests {
             assert_eq!(sync["cursor"], "");
         }
 
-        // upgraded: the next join is on schema 3, and so is everything after it
+        // upgraded: the next join is on the gateway's own schema, and so is
+        // everything after it
         mock.older.store(false, Ordering::Relaxed);
         mock.expire.store(1, Ordering::Relaxed);
-        until("it joins again", || mock.join_schemas.lock().unwrap().len() >= 3).await;
-        assert_eq!(*mock.join_schemas.lock().unwrap(), [3, 2, 3]);
+        until("it joins again", || mock.join_schemas.lock().unwrap().len() >= 4).await;
+        assert_eq!(*mock.join_schemas.lock().unwrap(), [4, 3, 2, 4]);
         // the schema 2 config names no epoch: it is not version 3 of "e1", which is fetched in full
         until("it has the schema 3 config", || {
             mock.polls.lock().unwrap().last().is_some_and(|tag| tag.as_deref() == Some("\"e1-v3\""))
@@ -3359,6 +3387,22 @@ mod tests {
         assert!(!received(Some(&held), &config3(8), false).older);
     }
 
+    // A replica one schema behind answering a schema 4 session: its config
+    // names an epoch but has no routing, tiers or weights. It is judged as an
+    // older control plane's is, so the gateway joins again.
+    #[test]
+    fn a_config_one_schema_behind_the_session_counts_as_older() {
+        let _globals = hold_globals();
+        let Loaded { held, .. } = received(None, &config3(7), true);
+        let answer = |version: i64| receive(Some(held.clone()), true, body(&config_on(3, version)), 4, false);
+        // the same config in a session of its own schema is the current one
+        assert!(!received(Some(&held), &config_on(3, 8), false).older);
+        assert!(matches!(answer(6), Received::Kept { confirmed: false, older: true, .. }));
+        assert!(matches!(answer(7), Received::Kept { confirmed: true, older: true, .. }));
+        let Received::Config(newer) = answer(8) else { panic!("a newer version is taken") };
+        assert!(newer.older && newer.cfg.version == 8);
+    }
+
     // Over the wire: the control plane is rolled back under a schema 3
     // session. The config held stays and counts as confirmed, and the
     // gateway joins again, on schema 2, where polls are long polls again.
@@ -3369,11 +3413,11 @@ mod tests {
         let (url, mock) = gateway_cp().await;
         let (st, running, _) = running(&url, None);
         until("it polls by name", || mock.polls.lock().unwrap().len() >= 2).await;
-        assert_eq!(*mock.join_schemas.lock().unwrap(), [3]);
+        assert_eq!(*mock.join_schemas.lock().unwrap(), [4]);
 
         mock.older.store(true, Ordering::Relaxed);
-        until("it joins again", || mock.join_schemas.lock().unwrap().len() >= 3).await;
-        assert_eq!(*mock.join_schemas.lock().unwrap(), [3, 3, 2]);
+        until("it joins again", || mock.join_schemas.lock().unwrap().len() >= 4).await;
+        assert_eq!(*mock.join_schemas.lock().unwrap(), [4, 4, 3, 2]);
         until("it polls as schema 2 does", || {
             mock.polls.lock().unwrap().last().is_some_and(|tag| tag.as_deref() == Some("\"v3\""))
         })
@@ -3404,7 +3448,7 @@ mod tests {
         let before = (cp.session(), cp.joins.load(Ordering::Relaxed));
         assert_eq!(cp.schema.load(Ordering::Relaxed), 2);
         assert!(!cp.try_upgrade().await);
-        assert_eq!(*mock.join_schemas.lock().unwrap(), [3, 2, 3], "asked once, not joined on 2 again");
+        assert_eq!(*mock.join_schemas.lock().unwrap(), [4, 3, 2, 4, 3], "each newer one asked once, not 2 again");
         assert_eq!((cp.session(), cp.joins.load(Ordering::Relaxed)), before, "the session in use is untouched");
         assert_eq!(cp.schema.load(Ordering::Relaxed), 2);
         // a refusal of the attempt is no verdict on the gateway
@@ -3415,10 +3459,10 @@ mod tests {
 
         mock.older.store(false, Ordering::Relaxed);
         assert!(cp.try_upgrade().await);
-        assert_eq!(cp.schema.load(Ordering::Relaxed), 3);
+        assert_eq!(cp.schema.load(Ordering::Relaxed), SCHEMA);
         assert_eq!(cp.joins.load(Ordering::Relaxed), before.1 + 1);
         let asked = mock.join_schemas.lock().unwrap().len();
-        assert!(!cp.try_upgrade().await, "nothing to look for on schema 3");
+        assert!(!cp.try_upgrade().await, "nothing to look for on the gateway's own schema");
         assert_eq!(mock.join_schemas.lock().unwrap().len(), asked);
 
         // the running gateway does it by itself
@@ -3429,7 +3473,7 @@ mod tests {
         until("it serves on schema 2", || st.is_ready()).await;
         let asked = mock.join_schemas.lock().unwrap().len();
         until("it asks again, twice", || mock.join_schemas.lock().unwrap().len() >= asked + 2).await;
-        assert!(mock.join_schemas.lock().unwrap()[asked..].iter().all(|schema| *schema == 3));
+        assert!(mock.join_schemas.lock().unwrap()[asked..].iter().all(|schema| *schema > 2));
         assert!(mock.digests.lock().unwrap().iter().all(|d| d.is_none()), "still a schema 2 session");
         mock.older.store(false, Ordering::Relaxed);
         until("it polls as schema 3 does", || mock.digests.lock().unwrap().last().unwrap().is_some()).await;

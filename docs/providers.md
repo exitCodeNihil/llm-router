@@ -31,7 +31,10 @@ Entra ID on Foundry needs the "Azure AI User" role on the resource.
   `claude-sonnet-4-5@20250929` on Vertex, an OpenRouter slug (`anthropic/claude-sonnet-4-5`).
 - **Pricing**: *Catalog* (prefilled when you pick from the list) or *Custom* ($ per 1M tokens;
   `0` is a valid price for local models). With no price, cost is recorded as unpriced.
-- **Priority**: lower runs first (default 0).
+- **Priority**: backends with the same priority form a tier, and lower tiers are tried first
+  (default 0).
+- **Weight**: a backend's share inside its tier under Weighted routing, 0 to 1000, default 1. 0 is
+  used only when the others in its tier have failed.
 
 Upstream names starting with `claude` use the Anthropic protocol automatically, which Foundry and
 Vertex require. A provider can serve a given upstream model under one model name only.
@@ -44,8 +47,37 @@ pattern has one price for every name it serves.
 ## Routing
 
 Give several models the same **Model name** (the same model on Vertex and OpenRouter, say). The
-gateway tries them by priority, then cheapest list price. It moves on at a connection error, 429 or
-5xx before anything has streamed, and skips a failing backend for 30 s, doubling to 5 min.
+**Models** page shows one card per model name, with its backends split into tiers by priority.
+
+**Routing** on the card picks how the backends inside a tier are ordered:
+
+| Strategy | Order inside a tier |
+|---|---|
+| **Cheapest first** (default) | Lowest list price first, unpriced last |
+| **Weighted** | Random, in proportion to each backend's weight |
+| **Least busy** | Fewest requests in flight first |
+| **Fastest** | Lowest recent time to the start of a response. Backends within 10% of the best share traffic. A backend with no measurement in the last 2 minutes is tried once to measure it |
+
+A request moves to the next tier only after every backend in the current tier has failed. It moves
+on at a connection error, 429 or 5xx before anything has streamed, and skips a failing backend for
+30 s, doubling to 5 min. A backend in cooldown is tried last.
+
+**On error** (the card's **Change** button) sets two more things:
+
+- **Try the next backend**: on by default. When off, the first backend's error is returned.
+- **Maximum backends tried**: empty for all of them. Only requests actually sent to a backend count.
+
+Least busy and Fastest use measurements that each process takes itself. The control plane and every
+gateway decide on their own, and the measurements start empty after a restart.
+
+Weighted and Least busy spread requests across providers, which can lower provider prompt-cache hits.
+
+The routing settings are also available through the API, admin only:
+
+- `GET /api/model-routing` lists the settings of each model name that has them.
+- `PUT /api/model-routing` with `{"model_name", "strategy", "failover", "max_attempts"}` sets them.
+  `strategy` is `cheapest`, `weighted`, `least_busy` or `fastest`. `max_attempts` is `null` for no cap.
+- `weight` is set on `/api/deployments`, and returned there.
 
 ## Check it
 
