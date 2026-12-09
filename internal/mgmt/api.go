@@ -64,6 +64,7 @@ type Server struct {
 	// GatewaySync names the providers an older gateway is not sent.
 	GatewaySync interface {
 		UnservedProviders(group string, schema int) []string
+		RoutingIgnored(group string, schema int) bool
 	}
 	HTTP   *metrics.HTTP // the control plane's own listener
 	Events *metrics.Events
@@ -130,12 +131,15 @@ func (m *Server) routes(handle func(string, http.Handler)) {
 	handle("GET /api/providers/{id}/models", h(m.providerModels))
 	handle("POST /api/providers", h(m.createProvider))
 	handle("PATCH /api/providers/{id}", h(m.patchProvider))
-	handle("DELETE /api/providers/{id}", h(m.deleteRow("providers")))
+	handle("DELETE /api/providers/{id}", h(m.deleteProvider))
 
 	handle("GET /api/deployments", h(m.listDeployments))
 	handle("POST /api/deployments", h(m.createDeployment))
-	handle("PATCH /api/deployments/{id}", h(m.patchRow("model_deployments", deploymentPatchCols)))
-	handle("DELETE /api/deployments/{id}", h(m.deleteRow("model_deployments")))
+	handle("PATCH /api/deployments/{id}", h(m.patchDeployment))
+	handle("DELETE /api/deployments/{id}", h(m.deleteDeployment))
+
+	handle("GET /api/model-routing", h(m.listModelRouting))
+	handle("PUT /api/model-routing", h(m.putModelRouting))
 
 	handle("GET /api/prices", h(m.listPrices))
 	handle("PUT /api/prices/{id...}", h(m.putPrice))
@@ -1032,7 +1036,7 @@ func (m *Server) syncPrices(w http.ResponseWriter, r *http.Request) {
 func (m *Server) listDeployments(w http.ResponseWriter, r *http.Request) {
 	m.list(w, r, `SELECT d.id, d.provider_id, p.name AS provider_name, d.model_name, d.upstream_name, d.api_flavor,
 		d.priority, d.catalog_model_id, d.input_per_1m, d.output_per_1m, d.cached_input_per_1m, d.context_tokens, d.region, d.timeout_ms,
-		d.enabled, d.created_at
+		d.weight, d.enabled, d.created_at
 		FROM model_deployments d JOIN providers p ON p.id = d.provider_id ORDER BY d.model_name, d.priority`)
 }
 
@@ -1050,8 +1054,17 @@ func (m *Server) createDeployment(w http.ResponseWriter, r *http.Request) {
 		ContextTokens    *int     `json:"context_tokens"`
 		Region           string   `json:"region"`
 		TimeoutMS        *int     `json:"timeout_ms"`
+		Weight           *int     `json:"weight"`
 	}](w, r)
 	if !ok {
+		return
+	}
+	weight := 1
+	if req.Weight != nil {
+		weight = *req.Weight
+	}
+	if weight < 0 || weight > 1000 {
+		httpError(w, http.StatusBadRequest, "weight must be between 0 and 1000")
 		return
 	}
 	if req.ProviderID == "" || req.ModelName == "" || req.UpstreamName == "" {
@@ -1068,9 +1081,9 @@ func (m *Server) createDeployment(w http.ResponseWriter, r *http.Request) {
 	}
 	id := store.NewID()
 	_, err := m.Store.Pool.Exec(r.Context(), `
-		INSERT INTO model_deployments (id, provider_id, model_name, upstream_name, api_flavor, priority, catalog_model_id, input_per_1m, output_per_1m, cached_input_per_1m, context_tokens, region, timeout_ms)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
-		id, req.ProviderID, req.ModelName, req.UpstreamName, req.APIFlavor, req.Priority, req.CatalogModelID, req.InputPer1M, req.OutputPer1M, req.CachedInputPer1M, req.ContextTokens, req.Region, req.TimeoutMS)
+		INSERT INTO model_deployments (id, provider_id, model_name, upstream_name, api_flavor, priority, catalog_model_id, input_per_1m, output_per_1m, cached_input_per_1m, context_tokens, region, timeout_ms, weight)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+		id, req.ProviderID, req.ModelName, req.UpstreamName, req.APIFlavor, req.Priority, req.CatalogModelID, req.InputPer1M, req.OutputPer1M, req.CachedInputPer1M, req.ContextTokens, req.Region, req.TimeoutMS, weight)
 	if err != nil {
 		httpError(w, http.StatusBadRequest, err.Error())
 		return

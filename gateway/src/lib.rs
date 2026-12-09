@@ -14,6 +14,7 @@ pub mod limits;
 pub mod log;
 pub mod metrics;
 pub mod resources;
+pub mod routing;
 pub mod server;
 pub mod spool;
 pub mod state;

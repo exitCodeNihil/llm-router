@@ -119,7 +119,20 @@ type Deployment struct {
 	CachedInputPer1M *float64 // optional; unset bills cache reads at the input rate
 	Region           string   // gateways in a group with this region try it first
 	TimeoutMS        *int     // wait for response headers before failing over; nil = default
+	Weight           int      // share inside its tier under the weighted strategy; 0 is fallback only
 }
+
+// Routing is how requests for one model name are spread over its backends.
+type Routing struct {
+	Strategy    string // cheapest | weighted | least_busy | fastest
+	Failover    bool
+	MaxAttempts int // 0: no cap
+}
+
+// DefaultRouting is today's behaviour, used for a model with no routing row.
+var DefaultRouting = Routing{Strategy: "cheapest", Failover: true}
+
+func (r Routing) IsDefault() bool { return r == DefaultRouting }
 
 // GatewayGroup is a set of data-plane gateways sharing a join token. It
 // decides who may use them, which region they prefer and what telemetry may
@@ -173,6 +186,7 @@ type Snapshot struct {
 	TeamsByID          map[string]*Team
 	DeploymentsByModel map[string][]*Deployment // sorted by priority asc
 	Prices             map[string]Price         // catalog model_id -> price
+	Routing            map[string]Routing       // by model name; only models with enabled deployments
 	Issuers            []*Issuer
 	// Spend holds current-period spend keyed by "key:"+id / "user:"+id / "team:"+id.
 	Spend map[string]Spend
@@ -298,21 +312,14 @@ func (s *Snapshot) Resolve(name string) (string, []*Deployment) {
 	if IsPattern(name) {
 		return name, nil
 	}
-	if ds := s.DeploymentsByModel[name]; len(ds) > 0 {
-		return name, ds
-	}
-	// ponytail: scans every model name on an exact miss, well under a microsecond
-	// for hundreds of names; precompute the patterns in SortDeployments if that grows.
-	best := ""
-	for p := range s.DeploymentsByModel {
-		if IsPattern(p) && len(p) > len(best) && strings.HasPrefix(name, p[:len(p)-1]) {
-			best = p
-		}
-	}
+	best := s.modelFor(name)
 	if best == "" {
 		return name, nil
 	}
 	ds := s.DeploymentsByModel[best]
+	if best == name {
+		return name, ds
+	}
 	rest := name[len(best)-1:]
 	out, copied := ds, false
 	for i, d := range ds {
@@ -333,6 +340,35 @@ func (s *Snapshot) Resolve(name string) (string, []*Deployment) {
 		out[i] = &dd
 	}
 	return best, out
+}
+
+// modelFor is the model name a requested name resolves to: an exact name, else
+// the longest pattern whose prefix matches; "" for none.
+func (s *Snapshot) modelFor(name string) string {
+	if IsPattern(name) {
+		return ""
+	}
+	if len(s.DeploymentsByModel[name]) > 0 {
+		return name
+	}
+	// ponytail: scans every model name on an exact miss, well under a microsecond
+	// for hundreds of names; precompute the patterns in SortDeployments if that grows.
+	best := ""
+	for p := range s.DeploymentsByModel {
+		if IsPattern(p) && len(p) > len(best) && strings.HasPrefix(name, p[:len(p)-1]) {
+			best = p
+		}
+	}
+	return best
+}
+
+// RoutingFor is the routing of the model a requested name resolves to, found
+// the way Resolve finds it; DefaultRouting when there is no row.
+func (s *Snapshot) RoutingFor(requested string) Routing {
+	if r, ok := s.Routing[s.modelFor(requested)]; ok {
+		return r
+	}
+	return DefaultRouting
 }
 
 // CallerCredentialOnly reports whether every backend for name forwards the

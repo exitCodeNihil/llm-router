@@ -138,3 +138,78 @@ ul.prose-list {
   overflow-wrap: anywhere;
   text-wrap: pretty;
 }
+
+/* A model's backends on the Models page: one grid per row so the columns line
+   up down the card. The weight column exists only under the weighted strategy. */
+.model-tier {
+  padding: var(--spacing-2) var(--spacing-4);
+  background: var(--color-background-muted);
+  color: var(--color-text-secondary);
+  font-family: var(--font-family-code);
+  font-size: var(--font-size-sm);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+.model-rows {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.model-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1.3fr) minmax(0, 1fr) 56px 80px;
+  grid-template-areas: "provider upstream pricing enabled actions";
+  align-items: center;
+  gap: var(--spacing-2) var(--spacing-4);
+  padding: var(--spacing-2) var(--spacing-4);
+}
+.model-rows--weighted .model-row {
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1.3fr) 190px minmax(0, 1fr) 56px 80px;
+  grid-template-areas: "provider upstream weight pricing enabled actions";
+}
+.model-row + .model-row {
+  border-top: 1px solid var(--color-border);
+}
+.model-row > * {
+  min-width: 0;
+}
+.model-cell-provider {
+  grid-area: provider;
+}
+.model-cell-upstream {
+  grid-area: upstream;
+}
+.model-cell-weight {
+  grid-area: weight;
+}
+.model-cell-pricing {
+  grid-area: pricing;
+}
+.model-cell-enabled {
+  grid-area: enabled;
+}
+.model-cell-actions {
+  grid-area: actions;
+  justify-self: end;
+}
+@media (max-width: 900px) {
+  .model-row,
+  .model-rows--weighted .model-row {
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    grid-template-areas:
+      "provider enabled actions"
+      "upstream upstream upstream"
+      "pricing pricing pricing";
+    gap: var(--spacing-1) var(--spacing-3);
+  }
+  .model-rows--weighted .model-row {
+    grid-template-areas:
+      "provider enabled actions"
+      "upstream upstream upstream"
+      "weight weight weight"
+      "pricing pricing pricing";
+  }
+}
+.model-cell-upstream {
+  overflow-wrap: anywhere;
+}

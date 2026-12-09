@@ -11,6 +11,7 @@ use http_body::{Body as HttpBody, Frame, SizeHint};
 use hyper::body::Incoming;
 use memchr::memchr;
 
+use crate::health::Busy;
 use crate::metrics::IN_FLIGHT;
 use crate::translate::SseTransform;
 use crate::usage::Emit;
@@ -97,13 +98,15 @@ pub struct Sse {
     carry: Vec<u8>,
     out: Vec<u8>,
     emit: Option<Emit>,
+    /// The upstream attempt's in-flight count, given back when the stream ends.
+    busy: Option<Busy>,
     start: Instant,
     ttft_ms: i64,
     ended: bool,
 }
 
 impl Sse {
-    pub fn new(upstream: Incoming, transform: Box<dyn SseTransform>, emit: Emit) -> Sse {
+    pub fn new(upstream: Incoming, transform: Box<dyn SseTransform>, emit: Emit, busy: Busy) -> Sse {
         let start = emit.start;
         Sse {
             upstream,
@@ -111,6 +114,7 @@ impl Sse {
             carry: Vec::new(),
             out: Vec::new(),
             emit: Some(emit),
+            busy: Some(busy),
             start,
             ttft_ms: 0,
             ended: false,
@@ -184,7 +188,9 @@ impl Sse {
         self.carry.drain(..start);
     }
 
+    /// The stream is over: it ended, failed, or the client went away.
     fn finish_usage(&mut self) {
+        self.busy = None;
         if let Some(mut e) = self.emit.take() {
             e.set_output(self.transform.take_output());
             e.send(200, "", self.transform.usage(), self.ttft_ms);

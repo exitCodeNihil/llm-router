@@ -1,9 +1,9 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Card } from "@astryxdesign/core/Card";
-import { VisuallyHidden } from "@astryxdesign/core/VisuallyHidden";
 import { HStack, VStack } from "@astryxdesign/core/Stack";
 import { Grid } from "@astryxdesign/core/Grid";
 import { Text } from "@astryxdesign/core/Text";
+import { Divider } from "@astryxdesign/core/Divider";
 import { Button } from "@astryxdesign/core/Button";
 import { IconButton } from "@astryxdesign/core/IconButton";
 import { Icon } from "@astryxdesign/core/Icon";
@@ -12,8 +12,6 @@ import { Badge } from "@astryxdesign/core/Badge";
 import { Banner } from "@astryxdesign/core/Banner";
 import { Tooltip } from "@astryxdesign/core/Tooltip";
 import { Switch } from "@astryxdesign/core/Switch";
-import { Table, pixel, proportional } from "@astryxdesign/core/Table";
-import type { TableColumn } from "@astryxdesign/core/Table";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { NumberInput } from "@astryxdesign/core/NumberInput";
 import { Selector } from "@astryxdesign/core/Selector";
@@ -26,18 +24,21 @@ import {
 import { Section } from "@astryxdesign/core/Section";
 import { useToast } from "@astryxdesign/core/Toast";
 
-import type { Deployment, Price, ProviderType } from "../lib/types";
+import type { Deployment, ModelRouting, Price, ProviderType, RoutingStrategy } from "../lib/types";
 import {
   useCreateDeployment,
   useDeleteDeployment,
   useDeployments,
+  useModelRouting,
   usePrices,
   useProviderModels,
   useProviders,
+  useSetModelRouting,
   useUpdateDeployment,
   useRoutingHealth,
 } from "../lib/hooks";
 import { money } from "../lib/format";
+import { STRATEGIES, onErrorLine, routingOf, routingSummary, shareLabel } from "../lib/routing";
 import { Empty, ErrorState, Loading, Page } from "../components/Page";
 import { Confirm, FormActions, FormDialog } from "../components/dialogs";
 import { IconEdit, IconPlus, IconTrash } from "../components/icons";
@@ -64,9 +65,12 @@ const DEFAULT_EXAMPLE = { model: "gpt-4o", upstream: "gpt-4o-2024-08-06", catalo
 
 function DeploymentForm({
   editing,
+  initialModel = "",
   onClose,
 }: {
   editing: Deployment | null;
+  /** Model name for a new backend added from a model's card. */
+  initialModel?: string;
   onClose: () => void;
 }) {
   const create = useCreateDeployment();
@@ -75,11 +79,12 @@ function DeploymentForm({
   const showToast = useToast();
 
   const [providerId, setProviderId] = useState(editing?.provider_id ?? "");
-  const [modelName, setModelName] = useState(editing?.model_name ?? "");
+  const [modelName, setModelName] = useState(editing?.model_name ?? initialModel);
   const [upstreamName, setUpstreamName] = useState(
     editing?.upstream_name ?? "",
   );
   const [priority, setPriority] = useState<number>(editing?.priority ?? 0);
+  const [weight, setWeight] = useState<number>(editing?.weight ?? 1);
   const [region, setRegion] = useState(editing?.region ?? "");
   const [timeoutS, setTimeoutS] = useState<number | null>(
     editing?.timeout_ms != null ? editing.timeout_ms / 1000 : null,
@@ -193,6 +198,7 @@ function DeploymentForm({
       model_name: modelName.trim(),
       upstream_name: upstreamName.trim(),
       priority,
+      weight,
       region: region.trim(),
       timeout_ms: timeoutS != null && timeoutS > 0 ? Math.round(timeoutS * 1000) : null,
       ...pricing,
@@ -288,8 +294,17 @@ function DeploymentForm({
             label="Priority"
             value={priority}
             onChange={setPriority}
-            description="Lower routes first among backends sharing a model name"
+            description="Backends with the same priority form a tier. Lower tiers are tried first."
             min={0}
+          />
+          <NumberInput
+            label="Weight"
+            value={weight}
+            onChange={setWeight}
+            description="Share inside its tier under Weighted routing. 0: fallback only."
+            min={0}
+            max={1000}
+            isIntegerOnly
           />
           <TextInput
             label="Region"
@@ -382,14 +397,12 @@ function ratesOf(d: Deployment, prices: Map<string, Price>) {
 }
 
 // Same rule as the gateway: priority, then cheapest, unpriced last, then name.
-// The table shows rows in the order traffic will try them.
+// Within a model, rows are listed in the order traffic will try them.
 function routingOrder(
   a: Deployment,
   b: Deployment,
   prices: Map<string, Price>,
 ): number {
-  if (a.model_name !== b.model_name)
-    return a.model_name.localeCompare(b.model_name);
   if (a.priority !== b.priority) return a.priority - b.priority;
   const ra = ratesOf(a, prices);
   const rb = ratesOf(b, prices);
@@ -431,8 +444,358 @@ function PricingCell({
   );
 }
 
+interface ModelGroup {
+  name: string;
+  /** Every backend of the model, enabled or not. */
+  count: number;
+  /** Enabled backends: one list per priority, lowest first, each in routing order. */
+  tiers: Deployment[][];
+  disabled: Deployment[];
+}
+
+function groupModels(rows: Deployment[], prices: Map<string, Price>): ModelGroup[] {
+  const byModel = new Map<string, Deployment[]>();
+  for (const d of rows) byModel.set(d.model_name, [...(byModel.get(d.model_name) ?? []), d]);
+  const order = (a: Deployment, b: Deployment) => routingOrder(a, b, prices);
+  return [...byModel.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([name, all]) => {
+      const tiers: Deployment[][] = [];
+      for (const d of all.filter((x) => x.enabled).sort(order)) {
+        const last = tiers[tiers.length - 1];
+        if (last && last[0].priority === d.priority) last.push(d);
+        else tiers.push([d]);
+      }
+      return { name, count: all.length, tiers, disabled: all.filter((x) => !x.enabled).sort(order) };
+    });
+}
+
+/** The weight of one backend: saved when the field loses focus or Enter is pressed. */
+function WeightCell({
+  d,
+  tier,
+  onSave,
+}: {
+  d: Deployment;
+  tier: Deployment[];
+  onSave: (d: Deployment, weight: number) => Promise<boolean>;
+}) {
+  const [draft, setDraft] = useState(d.weight);
+  // The last value sent, so Enter followed by blur does not save twice.
+  const sent = useRef(d.weight);
+  useEffect(() => {
+    setDraft(d.weight);
+    sent.current = d.weight;
+  }, [d.weight]);
+
+  async function commit() {
+    if (draft === d.weight || draft === sent.current) return;
+    sent.current = draft;
+    if (!(await onSave(d, draft))) {
+      sent.current = d.weight;
+      setDraft(d.weight);
+    }
+  }
+
+  const share = shareLabel(
+    tier.map((x) => (x.id === d.id ? { ...x, weight: draft } : x)),
+    { ...d, weight: draft },
+  );
+  return (
+    <HStack gap={2} vAlign="center">
+      <NumberInput
+        label={`Weight of ${d.provider_name}`}
+        isLabelHidden
+        size="sm"
+        width={84}
+        value={draft}
+        onChange={setDraft}
+        onBlur={commit}
+        onEnter={commit}
+        min={0}
+        max={1000}
+        isIntegerOnly
+      />
+      <span className="tnum">
+        <Text type="supporting" color="secondary">
+          {draft <= 0 ? "fallback only" : (share ?? "")}
+        </Text>
+      </span>
+    </HStack>
+  );
+}
+
+interface RowActions {
+  prices: Map<string, Price>;
+  cooling: Map<string, { failures: number; until: string }>;
+  passthrough: Set<string>;
+  onToggle: (d: Deployment) => void;
+  onEdit: (d: Deployment) => void;
+  onDelete: (d: Deployment) => void;
+  onWeight: (d: Deployment, weight: number) => Promise<boolean>;
+}
+
+function BackendRows({
+  backends,
+  heading,
+  weighted,
+  tier,
+  actions,
+}: {
+  backends: Deployment[];
+  heading?: string;
+  weighted: boolean;
+  /** The backends sharing a tier with these ones, for the weight shares; none for disabled rows. */
+  tier?: Deployment[];
+  actions: RowActions;
+}) {
+  const { prices, cooling, passthrough } = actions;
+  return (
+    <>
+      {heading && <div className="model-tier">{heading}</div>}
+      <ul className={`model-rows${weighted ? " model-rows--weighted" : ""}`}>
+        {backends.map((d) => {
+          const c = cooling.get(d.id);
+          const secs = c ? Math.max(0, Math.round((new Date(c.until).getTime() - Date.now()) / 1000)) : 0;
+          return (
+            <li key={d.id} className="model-row">
+              <div className="model-cell-provider">
+                <HStack gap={1.5} vAlign="center" wrap="wrap">
+                  <Text type="body">{d.provider_name}</Text>
+                  {passthrough.has(d.provider_id) && (
+                    <Tooltip content="Forwards the caller's own login. Works from Claude Code, not from the Playground or workspaces.">
+                      <Badge variant="neutral" label="pass-through" />
+                    </Tooltip>
+                  )}
+                  {c && (
+                    <Tooltip
+                      content={`${c.failures} consecutive failure${c.failures === 1 ? "" : "s"} — traffic goes to the next backend; retried in ${secs}s`}
+                    >
+                      <Badge variant="warning" label={`cooling ${secs}s`} />
+                    </Tooltip>
+                  )}
+                </HStack>
+              </div>
+              <div className="model-cell-upstream">
+                <Code>{d.upstream_name}</Code>
+              </div>
+              {weighted && (
+                <div className="model-cell-weight">
+                  {tier && tier.length > 1 ? <WeightCell d={d} tier={tier} onSave={actions.onWeight} /> : null}
+                </div>
+              )}
+              <div className="model-cell-pricing">
+                <PricingCell d={d} prices={prices} />
+              </div>
+              <div className="model-cell-enabled">
+                <Switch
+                  label={`${d.enabled ? "Disable" : "Enable"} ${d.model_name}`}
+                  isLabelHidden
+                  value={d.enabled}
+                  changeAction={() => actions.onToggle(d)}
+                />
+              </div>
+              <div className="model-cell-actions">
+                <HStack gap={1} hAlign="end">
+                  <IconButton
+                    label={`Edit ${d.model_name}`}
+                    variant="ghost"
+                    size="sm"
+                    icon={<Icon icon={IconEdit} size="sm" />}
+                    onClick={() => actions.onEdit(d)}
+                  />
+                  <IconButton
+                    label={`Delete ${d.model_name}`}
+                    variant="ghost"
+                    size="sm"
+                    icon={<Icon icon={IconTrash} size="sm" />}
+                    onClick={() => actions.onDelete(d)}
+                  />
+                </HStack>
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+    </>
+  );
+}
+
+function ModelCard({
+  group,
+  routing,
+  routingLoaded,
+  actions,
+  onAdd,
+  onOnError,
+}: {
+  group: ModelGroup;
+  routing: ModelRouting;
+  // False while the saved settings are unknown: a save then would overwrite them with the defaults.
+  routingLoaded: boolean;
+  actions: RowActions;
+  onAdd: (model: string) => void;
+  onOnError: (model: string) => void;
+}) {
+  const setRouting = useSetModelRouting();
+  const showToast = useToast();
+  // Shown until the save settles, so the selector does not flip back while it is in flight.
+  const [pending, setPending] = useState<RoutingStrategy | null>(null);
+
+  const enabled = group.tiers.flat().length;
+  const single = enabled <= 1;
+  const strategy = pending ?? routing.strategy;
+  const weighted = !single && strategy === "weighted";
+  const summary = routingSummary(group.tiers, { ...routing, strategy });
+
+  async function changeStrategy(next: RoutingStrategy) {
+    if (next === routing.strategy) return;
+    setPending(next);
+    try {
+      await setRouting.mutateAsync({ ...routing, strategy: next });
+      showToast({ body: "Routing saved" });
+    } catch (err) {
+      showToast({ body: err instanceof Error ? err.message : "Failed", type: "error" });
+    } finally {
+      setPending(null);
+    }
+  }
+
+  return (
+    <Card padding={0}>
+      <VStack gap={0}>
+        <HStack padding={4} gap={3} hAlign="between" vAlign="center" wrap="wrap">
+          <HStack gap={1.5} vAlign="center">
+            <Code>{group.name}</Code>
+            {group.count > 1 && <Badge variant="neutral" label={`${group.count} backends`} />}
+          </HStack>
+          <HStack gap={3} vAlign="center" wrap="wrap">
+            {single ? (
+              <Text type="supporting" color="secondary">
+                {enabled === 1 ? "single backend" : "no enabled backend"}
+              </Text>
+            ) : (
+              <HStack gap={2} vAlign="center">
+                <Text type="supporting" color="secondary">
+                  Routing
+                </Text>
+                <div style={{ minWidth: 168 }}>
+                  <Selector
+                    label={`Routing for ${group.name}`}
+                    isLabelHidden
+                    size="sm"
+                    value={strategy}
+                    isDisabled={!routingLoaded}
+                    onChange={(v) => changeStrategy(v as RoutingStrategy)}
+                    options={STRATEGIES.map((s) => ({ value: s.value, label: s.label }))}
+                  />
+                </div>
+              </HStack>
+            )}
+            <Button
+              label={`Add backend to ${group.name}`}
+              variant="ghost"
+              size="sm"
+              icon={<Icon icon={IconPlus} size="sm" />}
+              onClick={() => onAdd(group.name)}
+            >
+              Add backend
+            </Button>
+          </HStack>
+        </HStack>
+        {!single && (
+          <div style={{ padding: "0 var(--spacing-4) var(--spacing-3)" }}>
+            <Text type="supporting" color="secondary">
+              {STRATEGIES.find((s) => s.value === strategy)?.help}
+            </Text>
+          </div>
+        )}
+        <Divider />
+        {group.tiers.map((tier, i) => (
+          <BackendRows
+            key={tier[0].priority}
+            backends={tier}
+            tier={tier}
+            weighted={weighted}
+            heading={group.tiers.length > 1 ? `Tier ${i + 1} · ${i === 0 ? "tried first" : "fallback"}` : undefined}
+            actions={actions}
+          />
+        ))}
+        {group.disabled.length > 0 && (
+          <BackendRows backends={group.disabled} weighted={weighted} heading="Disabled" actions={actions} />
+        )}
+        {summary && (
+          <>
+            <Divider />
+            <VStack gap={1.5} padding={4}>
+              <Text type="body">{summary}</Text>
+              <HStack gap={2} hAlign="between" vAlign="center" wrap="wrap">
+                <Text type="supporting" color="secondary">
+                  {onErrorLine(routing)}
+                </Text>
+                <Button
+                  label={`Change on error settings for ${group.name}`}
+                  variant="ghost"
+                  size="sm"
+                  isDisabled={!routingLoaded}
+                  onClick={() => onOnError(group.name)}
+                >
+                  Change
+                </Button>
+              </HStack>
+            </VStack>
+          </>
+        )}
+      </VStack>
+    </Card>
+  );
+}
+
+function OnErrorForm({ model, routing, onClose }: { model: string; routing: ModelRouting; onClose: () => void }) {
+  const setRouting = useSetModelRouting();
+  const showToast = useToast();
+  const [failover, setFailover] = useState(routing.failover);
+  const [maxAttempts, setMaxAttempts] = useState<number | null>(routing.max_attempts);
+
+  async function submit(e: React.FormEvent) {
+    e.preventDefault();
+    try {
+      await setRouting.mutateAsync({ ...routing, failover, max_attempts: maxAttempts });
+      showToast({ body: "Routing saved" });
+      onClose();
+    } catch (err) {
+      showToast({ body: err instanceof Error ? err.message : "Failed", type: "error" });
+    }
+  }
+
+  return (
+    <form onSubmit={submit} noValidate aria-label={`On error for ${model}`}>
+      <VStack gap={4}>
+        <Switch
+          label="Try the next backend"
+          description="On a connection error, timeout, 429 or 5xx before anything has streamed."
+          value={failover}
+          onChange={setFailover}
+        />
+        <NumberInput
+          label="Maximum backends tried"
+          description="Empty: every backend. Counts requests actually sent."
+          value={maxAttempts}
+          onChange={setMaxAttempts}
+          hasClear
+          min={1}
+          isIntegerOnly
+          isDisabled={!failover}
+        />
+        <FormActions onCancel={onClose} submitLabel="Save" isLoading={setRouting.isPending} />
+      </VStack>
+    </form>
+  );
+}
+
 export default function Models() {
   const deployments = useDeployments();
+  const routingRows = useModelRouting();
   const priceRows = usePrices();
   const prices = useMemo(
     () => new Map((priceRows.data ?? []).map((p) => [p.model_id, p])),
@@ -457,7 +820,9 @@ export default function Models() {
     [providerRows.data],
   );
 
-  // Search only: the row order *is* the routing order, so no column sort.
+  // The search matches a model by its name or by anything about its backends,
+  // then shows the whole card: a card with some backends hidden would describe
+  // routing that is not what happens.
   const tools = useTableTools(
     deployments.data as Array<Deployment & Record<string, unknown>> | undefined,
     {
@@ -466,42 +831,19 @@ export default function Models() {
       sort: false,
     },
   );
-
-  // Rows in routing order, grouped by model: the first row of a group carries
-  // the name, the rest read as its fallbacks. Grouping runs on the *filtered*
-  // rows so a search never shows a fallback under someone else's name, and
-  // only enabled backends take part in the order, as in the gateway;
-  // disabled ones trail their group unranked.
-  const rows = useMemo(() => {
-    const filtered = [...(tools.rows ?? [])];
-    const sorted = filtered.sort((a, b) => {
-      if (a.model_name !== b.model_name) return routingOrder(a, b, prices);
-      if (a.enabled !== b.enabled) return a.enabled ? -1 : 1;
-      return routingOrder(a, b, prices);
-    });
-    return sorted.map((d, i) => {
-      const first = i === 0 || sorted[i - 1].model_name !== d.model_name;
-      let size = 1;
-      for (
-        let j = i + 1;
-        j < sorted.length && sorted[j].model_name === d.model_name;
-        j++
-      )
-        size++;
-      let rank = d.enabled ? 1 : 0;
-      for (
-        let j = i - 1;
-        d.enabled && j >= 0 && sorted[j].model_name === d.model_name;
-        j--
-      )
-        rank++;
-      return { ...d, _first: first, _rank: rank, _size: first ? size : 0 };
-    });
-  }, [tools.rows, prices]);
+  const groups = useMemo(() => {
+    const names = new Set((tools.rows ?? []).map((d) => d.model_name));
+    return groupModels(
+      (deployments.data ?? []).filter((d) => names.has(d.model_name)),
+      prices,
+    );
+  }, [tools.rows, deployments.data, prices]);
 
   const [showForm, setShowForm] = useState(false);
   const [editing, setEditing] = useState<Deployment | null>(null);
+  const [addTo, setAddTo] = useState("");
   const [deleting, setDeleting] = useState<Deployment | null>(null);
+  const [onErrorFor, setOnErrorFor] = useState<string | null>(null);
 
   // Confirmed rather than applied on click: enabling starts sending real traffic
   // (and spend) to an upstream, disabling silently removes it from routing.
@@ -519,128 +861,53 @@ export default function Models() {
     }
   }
 
-  const columns: TableColumn<Deployment & Record<string, unknown>>[] = [
-    {
-      key: "model_name",
-      header: "Model",
-      width: proportional(1.2),
-      renderCell: (d) =>
-        d._first ? (
-          <HStack gap={1.5} vAlign="center">
-            <Code>{d.model_name}</Code>
-            {(d._size as number) > 1 && (
-              <Badge variant="neutral" label={`${d._size} backends`} />
-            )}
-          </HStack>
-        ) : (
-          <Text type="supporting" color="secondary">
-            ↳ fallback #{String(d._rank)}
-          </Text>
-        ),
+  async function saveWeight(d: Deployment, weight: number) {
+    try {
+      await update.mutateAsync({ id: d.id, weight });
+      showToast({ body: "Weight saved" });
+      return true;
+    } catch (err) {
+      showToast({ body: err instanceof Error ? err.message : "Failed", type: "error" });
+      return false;
+    }
+  }
+
+  const actions: RowActions = {
+    prices,
+    cooling,
+    passthrough,
+    onToggle: setToggling,
+    onEdit: (d) => {
+      setEditing(d);
+      setAddTo("");
+      setShowForm(true);
     },
-    {
-      key: "provider_name",
-      header: "Provider",
-      width: proportional(1),
-      renderCell: (d) => {
-        const c = cooling.get(d.id);
-        const secs = c
-          ? Math.max(
-              0,
-              Math.round((new Date(c.until).getTime() - Date.now()) / 1000),
-            )
-          : 0;
-        return (
-          <HStack gap={1.5} vAlign="center">
-            <Text type="body">{d.provider_name}</Text>
-            {passthrough.has(d.provider_id) && (
-              <Tooltip content="Forwards the caller's own login. Works from Claude Code, not from the Playground or workspaces.">
-                <Badge variant="neutral" label="pass-through" />
-              </Tooltip>
-            )}
-            {c && (
-              <Tooltip
-                content={`${c.failures} consecutive failure${c.failures === 1 ? "" : "s"} — traffic goes to the next backend; retried in ${secs}s`}
-              >
-                <Badge variant="warning" label={`cooling ${secs}s`} />
-              </Tooltip>
-            )}
-          </HStack>
-        );
-      },
-    },
-    {
-      key: "upstream_name",
-      header: "Upstream",
-      width: proportional(1.2),
-      renderCell: (d) => <Code>{d.upstream_name}</Code>,
-    },
-    { key: "priority", header: "Priority", width: pixel(84), align: "end" },
-    {
-      key: "pricing",
-      header: "Pricing (in/out)",
-      width: proportional(1),
-      renderCell: (d) => <PricingCell d={d} prices={prices} />,
-    },
-    {
-      key: "enabled",
-      header: "Enabled",
-      width: pixel(88),
-      renderCell: (d) => (
-        <Switch
-          label={`${d.enabled ? "Disable" : "Enable"} ${d.model_name}`}
-          isLabelHidden
-          value={d.enabled}
-          changeAction={() => setToggling(d)}
-        />
-      ),
-    },
-    {
-      key: "actions",
-      header: <VisuallyHidden>Actions</VisuallyHidden>,
-      width: pixel(88),
-      align: "end",
-      renderCell: (d) => (
-        <HStack gap={1} hAlign="end">
-          <IconButton
-            label={`Edit ${d.model_name}`}
-            variant="ghost"
-            size="sm"
-            icon={<Icon icon={IconEdit} size="sm" />}
-            onClick={() => {
-              setEditing(d);
-              setShowForm(true);
-            }}
-          />
-          <IconButton
-            label={`Delete ${d.model_name}`}
-            variant="ghost"
-            size="sm"
-            icon={<Icon icon={IconTrash} size="sm" />}
-            onClick={() => setDeleting(d)}
-          />
-        </HStack>
-      ),
-    },
-  ];
+    onDelete: setDeleting,
+    onWeight: saveWeight,
+  };
+
+  const openAdd = (model: string) => {
+    setEditing(null);
+    setAddTo(model);
+    setShowForm(true);
+  };
 
   const addButton = (
     <Button
       label="Add model"
       variant="primary"
       icon={<Icon icon={IconPlus} size="sm" />}
-      onClick={() => {
-        setEditing(null);
-        setShowForm(true);
-      }}
+      onClick={() => openAdd("")}
     />
   );
+
+  const empty = !deployments.isLoading && !deployments.error && (deployments.data?.length ?? 0) === 0;
 
   return (
     <Page
       eyebrow="Routing"
       title="Models"
-      description="Backends behind each model name, in routing order: priority, then cheapest. A failing backend is held out."
+      description="Backends behind each model name. Priority splits them into tiers; the routing strategy orders the backends inside a tier. A failing backend is held out."
       action={
         <HStack gap={2} vAlign="center">
           <SearchBox
@@ -652,32 +919,53 @@ export default function Models() {
         </HStack>
       }
     >
-      <Card padding={0}>
-        {deployments.isLoading ? (
+      {deployments.isLoading ? (
+        <Card padding={0}>
           <Loading />
-        ) : deployments.error ? (
+        </Card>
+      ) : deployments.error ? (
+        <Card padding={0}>
           <ErrorState
             error={deployments.error}
             onRetry={() => deployments.refetch()}
           />
-        ) : (deployments.data?.length ?? 0) === 0 ? (
+        </Card>
+      ) : empty ? (
+        <Card padding={0}>
           <Empty
             title="No models yet"
             description="Expose a model name clients can call, backed by one of your providers."
             action={addButton}
           />
-        ) : (
-          <Table
-            data={rows}
-            columns={columns}
-            idKey="id"
-            density="balanced"
-            dividers="rows"
-            hasHover
-            textOverflow="truncate"
-          />
-        )}
-      </Card>
+        </Card>
+      ) : (
+        <VStack gap={4}>
+          {routingRows.error && (
+            <Banner
+              status="warning"
+              title="Routing settings did not load"
+              description="The strategies below show the defaults, not what is saved. Reload to try again."
+            />
+          )}
+          {groups.length === 0 ? (
+            <Card padding={0}>
+              <Empty title="No matching models" description="No model, provider or upstream matches that search." />
+            </Card>
+          ) : (
+            groups.map((g) => (
+              <ModelCard
+                key={g.name}
+                group={g}
+                routing={routingOf(g.name, routingRows.data)}
+                routingLoaded={routingRows.data !== undefined}
+                actions={actions}
+                onAdd={openAdd}
+                onOnError={setOnErrorFor}
+              />
+            ))
+          )}
+        </VStack>
+      )}
 
       {showForm && (
         <FormDialog
@@ -688,7 +976,18 @@ export default function Models() {
         >
           <DeploymentForm
             editing={editing}
+            initialModel={addTo}
             onClose={() => setShowForm(false)}
+          />
+        </FormDialog>
+      )}
+
+      {onErrorFor && (
+        <FormDialog isOpen onClose={() => setOnErrorFor(null)} title={`On error for ${onErrorFor}`}>
+          <OnErrorForm
+            model={onErrorFor}
+            routing={routingOf(onErrorFor, routingRows.data)}
+            onClose={() => setOnErrorFor(null)}
           />
         </FormDialog>
       )}

@@ -111,6 +111,10 @@ struct Doc<'a> {
     emails: BTreeMap<String, String>,
     #[serde(borrow, default, skip_serializing_if = "Option::is_none")]
     telemetry: Option<&'a RawValue>,
+    /// Schema 4. A field this struct does not name is lost when a patched
+    /// config is written out, so each one is carried here.
+    #[serde(borrow, default, skip_serializing_if = "Option::is_none")]
+    routing: Option<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
@@ -166,6 +170,8 @@ struct Rest<'a> {
     issuers: Option<&'a RawValue>,
     #[serde(borrow, default)]
     telemetry: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    routing: Option<&'a RawValue>,
     #[serde(default)]
     rest_hash: String,
 }
@@ -241,6 +247,7 @@ pub fn apply(full: &[u8], delta: &[u8], base: &Base) -> Result<Vec<u8>, String> 
         doc.prices = rest.prices;
         doc.issuers = rest.issuers;
         doc.telemetry = rest.telemetry;
+        doc.routing = rest.routing;
         doc.rest_hash = rest.rest_hash;
     }
     doc.version = d.version;
@@ -387,6 +394,32 @@ pub(crate) mod tests {
         // and the result is a config the gateway reads
         let w: Wire = serde_json::from_value(out).unwrap();
         assert!(w.issuers.is_empty() && w.prices.is_empty() && w.keys.len() == 2);
+    }
+
+    // Schema 4's routing is part of the rest: it survives a delta that does
+    // not touch the rest, and is replaced, or removed, with it.
+    #[test]
+    fn routing_travels_with_the_rest() {
+        let mut base = base_config();
+        let routing = json!({"m1": {"strategy": "weighted", "failover": true, "max_attempts": 0}});
+        base["schema"] = 4.into();
+        base["routing"] = routing.clone();
+        let base = sealed(base);
+        let out = applied(&base, &delta_on(&base, 6, json!({"users": {"remove": ["u2"]}}))).unwrap();
+        assert_eq!(out["routing"], routing);
+        let w: Wire = serde_json::from_value(out).unwrap();
+        assert_eq!(w.routing["m1"].strategy, "weighted");
+
+        let next = json!({"m1": {"strategy": "fastest", "failover": false, "max_attempts": 2}});
+        let rest = json!({"group": base["group"], "rest_hash": "r2", "deployments": base["deployments"],
+            "providers": base["providers"], "routing": next});
+        let out = applied(&base, &delta_on(&base, 7, json!({"rest": rest}))).unwrap();
+        assert_eq!(out["routing"], next);
+
+        let rest = json!({"group": base["group"], "rest_hash": "r3", "deployments": base["deployments"],
+            "providers": base["providers"]});
+        let out = applied(&base, &delta_on(&base, 8, json!({"rest": rest}))).unwrap();
+        assert!(out.get("routing").is_none(), "no routing in the rest: none at all");
     }
 
     #[test]

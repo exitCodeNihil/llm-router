@@ -96,6 +96,8 @@ export interface Deployment {
   model_name: string;
   upstream_name: string;
   priority: number;
+  /** Share inside its tier under the weighted strategy (0..1000); 0 is fallback only. */
+  weight: number;
   catalog_model_id: string | null;
   /** Optional, operator-set context window in tokens; informational only. */
   context_tokens: number | null;
@@ -109,6 +111,17 @@ export interface Deployment {
   timeout_ms: number | null;
   enabled: boolean;
   created_at: string;
+}
+
+export type RoutingStrategy = "cheapest" | "weighted" | "least_busy" | "fastest";
+
+/** How requests are spread over the backends of one model name. A model without a row has the defaults. */
+export interface ModelRouting {
+  model_name: string;
+  strategy: RoutingStrategy;
+  failover: boolean;
+  /** null: no cap. */
+  max_attempts: number | null;
 }
 
 export interface WorkspaceTemplate {
@@ -553,6 +566,8 @@ export interface Node {
   old_token?: boolean;
   /** Providers this gateway leaves out because it is older than 0.3. */
   unserved_providers?: string[];
+  /** Older than 0.5: ignores routing strategies and On error settings. */
+  ignores_routing?: boolean;
   uptime_s: number;
   /** CPU use against the node's CPU allowance. */
   cpu_pct: number;

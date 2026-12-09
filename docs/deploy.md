@@ -112,6 +112,9 @@ exactly like the control plane's own `/v1`. A group can:
   the usual order. With **Only this region** on, the group's gateways use no other deployments
   and are not sent their credentials; a model with no deployment in the region is not served
   there. The control plane's own `/v1` has no region and is not affected.
+  With a region, the group's in-region deployments form the first tiers, and the routing strategy
+  applies inside each tier. Gateways older than 0.5 ignore routing strategies and **On error**
+  settings and try deployments in list order. The Gateways page marks them **ignores routing**.
 - **limit telemetry.** Never capture prompts and responses, or never export at all.
 
 Limits and budgets stay on keys, users and teams, and hold across every gateway. Each gateway syncs

@@ -315,6 +315,17 @@ func (s *Server) UnservedProviders(group string, schema int) []string {
 	return slices.Clone(s.encoded(snap, group, schema).built.unserved)
 }
 
+// RoutingIgnored reports whether gateway group `group`'s models carry routing
+// (a strategy, no failover, an attempt cap) that a gateway on config schema
+// `schema` does not understand and so ignores.
+func (s *Server) RoutingIgnored(group string, schema int) bool {
+	snap := s.Snapshots.Get()
+	if schema < 1 || schema >= schemaVersion || snap == nil || snap.GatewayGroups[group] == nil {
+		return false
+	}
+	return s.encoded(snap, group, schema).built.ignoresRouting
+}
+
 func (s *Server) encoded(snap *snapshot.Snapshot, group string, schema int) *encoded {
 	key := group + ":" + strconv.Itoa(schema)
 	s.mu.Lock()

@@ -464,3 +464,212 @@ func TestExportVerdicts(t *testing.T) {
 		}
 	}
 }
+
+// routingFixture: a model with three backends in two priorities, one of them
+// in the eu, a second model, and routing rows for both.
+func routingFixture() *snapshot.Snapshot {
+	s := fixture()
+	p := s.DeploymentsByModel["gpt-b"][0].Provider
+	s.DeploymentsByModel["gpt-r"] = []*snapshot.Deployment{
+		{ID: "r-us0", Provider: p, ModelName: "gpt-r", UpstreamName: "r", Region: "us", Priority: 0, Weight: 70},
+		{ID: "r-eu1", Provider: p, ModelName: "gpt-r", UpstreamName: "r", Region: "eu", Priority: 1, Weight: 0},
+		{ID: "r-us1", Provider: p, ModelName: "gpt-r", UpstreamName: "r", Region: "us", Priority: 1, Weight: 1},
+		{ID: "r-us1b", Provider: p, ModelName: "gpt-r", UpstreamName: "r", Region: "us", Priority: 1, Weight: 1},
+	}
+	s.Routing = map[string]snapshot.Routing{
+		"gpt-r":  {Strategy: "weighted", Failover: false, MaxAttempts: 2},
+		"gpt-b":  snapshot.DefaultRouting, // stored but default: not sent
+		"gpt-a":  {Strategy: "fastest", Failover: true},
+		"nobody": {Strategy: "weighted", Failover: true}, // no deployments
+	}
+	return s
+}
+
+func tiersOf(c Config, model string) map[string]int {
+	out := map[string]int{}
+	for _, d := range c.Deployments {
+		if d.ModelName == model {
+			out[d.ID] = *d.Tier
+		}
+	}
+	return out
+}
+
+func TestConfigTiers(t *testing.T) {
+	eq := func(t *testing.T, got, want map[string]int) {
+		t.Helper()
+		if len(got) != len(want) {
+			t.Fatalf("tiers %v, want %v", got, want)
+		}
+		for id, tier := range want {
+			if got[id] != tier {
+				t.Fatalf("tiers %v, want %v", got, want)
+			}
+		}
+	}
+	// No region: the dense rank of the priority.
+	b := buildConfig(routingFixture(), &snapshot.GatewayGroup{ID: "g", Name: "none"}, schemaVersion)
+	eq(t, tiersOf(b.cfg, "gpt-r"), map[string]int{"r-us0": 0, "r-eu1": 1, "r-us1": 1, "r-us1b": 1})
+	// A region: its own backends first, then by priority.
+	b = buildConfig(routingFixture(), &snapshot.GatewayGroup{ID: "g", Name: "eu", Region: "eu"}, schemaVersion)
+	eq(t, tiersOf(b.cfg, "gpt-r"), map[string]int{"r-eu1": 0, "r-us0": 1, "r-us1": 2, "r-us1b": 2})
+	var order []string
+	for _, d := range b.cfg.Deployments {
+		if d.ModelName == "gpt-r" {
+			order = append(order, d.ID)
+		}
+	}
+	if strings.Join(order, ",") != "r-eu1,r-us0,r-us1,r-us1b" {
+		t.Fatalf("deployments not in tier order: %v", order)
+	}
+	// Strict: only the region's backends are sent, and they count from 0.
+	b = buildConfig(routingFixture(), &snapshot.GatewayGroup{ID: "g", Name: "eu", Region: "eu", StrictRegion: true}, schemaVersion)
+	eq(t, tiersOf(b.cfg, "gpt-r"), map[string]int{"r-eu1": 0})
+	// Weight 0 is sent, not left out.
+	for _, d := range b.cfg.Deployments {
+		if d.ID == "r-eu1" && (d.Weight == nil || *d.Weight != 0) {
+			t.Fatalf("weight 0 not sent: %+v", d)
+		}
+	}
+}
+
+func TestConfigRoutingEntries(t *testing.T) {
+	b := buildConfig(routingFixture(), &snapshot.GatewayGroup{ID: "g", Name: "none"}, schemaVersion)
+	want := map[string]Routing{
+		"gpt-r": {Strategy: "weighted", Failover: false, MaxAttempts: 2},
+		"gpt-a": {Strategy: "fastest", Failover: true},
+	}
+	if len(b.cfg.Routing) != len(want) || b.cfg.Routing["gpt-r"] != want["gpt-r"] || b.cfg.Routing["gpt-a"] != want["gpt-a"] {
+		t.Fatalf("routing %+v, want %+v (no default entry, none for a model with no deployments)", b.cfg.Routing, want)
+	}
+	raw, _ := json.Marshal(b.cfg)
+	if !strings.Contains(string(raw), `"routing":{`) || !strings.Contains(string(raw), `"max_attempts":0`) {
+		t.Fatalf("wire form: %s", raw)
+	}
+
+	// Only models the group is sent: a strict eu group has no gpt-b/gpt-a eu
+	// deployment of its own except gpt-a's, and the team limit hides gpt-r.
+	strict := buildConfig(routingFixture(), &snapshot.GatewayGroup{ID: "g", Name: "eu", Region: "eu", StrictRegion: true}, schemaVersion)
+	if _, ok := strict.cfg.Routing["gpt-r"]; !ok {
+		t.Errorf("gpt-r has an eu backend and should carry its routing: %+v", strict.cfg.Routing)
+	}
+	s := routingFixture()
+	s.DeploymentsByModel["gpt-r"] = s.DeploymentsByModel["gpt-r"][:1] // us only
+	strict = buildConfig(s, &snapshot.GatewayGroup{ID: "g", Name: "eu", Region: "eu", StrictRegion: true}, schemaVersion)
+	if _, ok := strict.cfg.Routing["gpt-r"]; ok {
+		t.Errorf("a model the strict group is not sent still carries routing: %+v", strict.cfg.Routing)
+	}
+	// A team-limited group is not sent models its callers cannot reach.
+	team := buildConfig(routingFixture(), &snapshot.GatewayGroup{ID: "g", Name: "a", AllowedTeams: map[string]bool{"A": true}}, schemaVersion)
+	if _, ok := team.cfg.Routing["gpt-r"]; ok {
+		t.Errorf("gpt-r is not reachable by team A: %+v", team.cfg.Routing)
+	}
+	if _, ok := team.cfg.Routing["gpt-a"]; !ok {
+		t.Errorf("gpt-a is reachable by team A: %+v", team.cfg.Routing)
+	}
+	// No routing at all: the key is absent.
+	plain := buildConfig(fixture(), &snapshot.GatewayGroup{ID: "g", Name: "none"}, schemaVersion)
+	if raw, _ := json.Marshal(plain.cfg); strings.Contains(string(raw), `"routing"`) {
+		t.Errorf("routing key present with no entries: %s", raw)
+	}
+}
+
+// A schema 3 gateway is sent exactly what it was before routing existed, and
+// a change of routing or weight does not touch its config or digest.
+func TestConfigSchema3IgnoresRouting(t *testing.T) {
+	g := &snapshot.GatewayGroup{ID: "g", Name: "eu", Region: "eu"}
+	plain, withRouting := routingFixture(), routingFixture()
+	withRouting.Routing = nil
+	for _, d := range plain.DeploymentsByModel["gpt-r"] {
+		d.Weight = 0
+	}
+	for _, d := range withRouting.DeploymentsByModel["gpt-r"] {
+		d.Weight = 500
+	}
+	a := buildConfig(plain, g, 3)
+	b := buildConfig(withRouting, g, 3)
+	seal(&a.cfg, "e")
+	seal(&b.cfg, "e")
+	ja, _ := json.Marshal(a.cfg)
+	jb, _ := json.Marshal(b.cfg)
+	if string(ja) != string(jb) {
+		t.Fatalf("schema 3 config depends on routing:\n%s\n%s", ja, jb)
+	}
+	for _, key := range []string{`"tier"`, `"weight"`, `"routing"`} {
+		if strings.Contains(string(ja), key) {
+			t.Errorf("schema 3 config carries %s", key)
+		}
+	}
+	// And at schema 4 both are there.
+	c := buildConfig(routingFixture(), g, 4)
+	jc, _ := json.Marshal(c.cfg)
+	for _, key := range []string{`"tier":0`, `"weight":70`, `"routing":`} {
+		if !strings.Contains(string(jc), key) {
+			t.Errorf("schema 4 config lacks %s: %s", key, jc)
+		}
+	}
+	if c.cfg.Schema != 4 || schemaVersion != 4 {
+		t.Errorf("schema %d, newest %d", c.cfg.Schema, schemaVersion)
+	}
+}
+
+func TestRoutingIgnored(t *testing.T) {
+	s := routingFixture()
+	srv := &Server{Snapshots: &snapshot.Holder{}}
+	s.GatewayGroups = map[string]*snapshot.GatewayGroup{"g": {ID: "g", Name: "g"}}
+	srv.Snapshots.Set(s)
+	for schema, want := range map[int]bool{0: false, 1: true, 2: true, 3: true, 4: false, 5: false} {
+		if got := srv.RoutingIgnored("g", schema); got != want {
+			t.Errorf("RoutingIgnored(schema %d) = %v, want %v", schema, got, want)
+		}
+	}
+	if srv.RoutingIgnored("missing", 3) {
+		t.Error("an unknown group ignores nothing")
+	}
+	s2 := fixture() // no routing rows
+	s2.Version = 8
+	s2.GatewayGroups = s.GatewayGroups
+	srv.Snapshots.Set(s2)
+	if srv.RoutingIgnored("g", 3) {
+		t.Error("nothing to ignore without routing entries")
+	}
+	// Default rows are not entries.
+	s3 := fixture()
+	s3.Version = 9
+	s3.GatewayGroups = s.GatewayGroups
+	s3.Routing = map[string]snapshot.Routing{"gpt-a": snapshot.DefaultRouting}
+	srv.Snapshots.Set(s3)
+	if srv.RoutingIgnored("g", 3) {
+		t.Error("a default routing row is not an entry")
+	}
+}
+
+func TestDeltaCarriesRoutingChange(t *testing.T) {
+	s := routingFixture()
+	var tr tracker
+	v7 := sealed(s)
+	tr.advance(&v7)
+	s.Version = 8
+	s.Routing["gpt-r"] = snapshot.Routing{Strategy: "least_busy", Failover: true}
+	v8 := sealed(s)
+	tr.advance(&v8)
+	d := tr.since(&v8, 7, v7.Digest)
+	if d == nil || d.Rest == nil || d.Keys != nil || d.Users != nil || d.Teams != nil {
+		t.Fatalf("a routing change should be a rest-only delta: %+v", d)
+	}
+	if got := d.Rest.Routing["gpt-r"]; got.Strategy != "least_busy" || got.Failover != true || got.MaxAttempts != 0 {
+		t.Errorf("delta routing: %+v", d.Rest.Routing)
+	}
+	if v7.RestHash == v8.RestHash || v7.Digest == v8.Digest {
+		t.Error("routing is not covered by the rest hash")
+	}
+	// Taking it away is a change too.
+	s.Version = 9
+	s.Routing = nil
+	v9 := sealed(s)
+	tr.advance(&v9)
+	d = tr.since(&v9, 8, v8.Digest)
+	if d == nil || d.Rest == nil || len(d.Rest.Routing) != 0 {
+		t.Errorf("removal: %+v", d)
+	}
+}

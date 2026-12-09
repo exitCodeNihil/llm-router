@@ -13,9 +13,10 @@ use serde::Deserialize;
 
 use crate::health::{self, Health};
 use crate::limits::{self, Scope};
+use crate::routing::{Backend, Routing, Strategy};
 
 /// The wire schema this gateway speaks (gwsync.schemaVersion).
-pub const SCHEMA: i64 = 3;
+pub const SCHEMA: i64 = 4;
 
 // ---- wire ---------------------------------------------------------------------------------
 
@@ -55,6 +56,33 @@ pub struct Wire {
     /// The capture policy and this group's content scopes (schema 2).
     #[serde(default)]
     pub telemetry: Option<crate::telemetry::WireTelemetry>,
+    /// The non-default routing of the models sent, by model name (schema 4).
+    #[serde(default)]
+    pub routing: HashMap<String, WireRouting>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WireRouting {
+    #[serde(default)]
+    pub strategy: String,
+    #[serde(default = "yes")]
+    pub failover: bool,
+    #[serde(default)]
+    pub max_attempts: i64,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl WireRouting {
+    fn routing(&self) -> Routing {
+        Routing {
+            strategy: Strategy::parse(&self.strategy),
+            failover: self.failover,
+            max_attempts: self.max_attempts.clamp(0, u32::MAX as i64) as u32,
+        }
+    }
 }
 
 /// An identity-token issuer (gwsync.Issuer).
@@ -173,6 +201,15 @@ pub struct WireDeployment {
     pub input_per_1m: Option<f64>,
     pub output_per_1m: Option<f64>,
     pub cached_input_per_1m: Option<f64>,
+    /// Schema 4. Before it every backend is tier 0, weight 1: the list order.
+    #[serde(default)]
+    pub tier: i64,
+    #[serde(default = "one")]
+    pub weight: i64,
+}
+
+fn one() -> i64 {
+    1
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -325,6 +362,10 @@ pub struct Deployment {
     pub input_per_1m: Option<f64>,
     pub output_per_1m: Option<f64>,
     pub cached_input_per_1m: Option<f64>,
+    /// Lower tiers are tried first; weight is the share inside a tier under
+    /// the weighted strategy.
+    pub tier: u32,
+    pub weight: u32,
     pub health: Arc<Health>,
     /// The upstream URL for an OpenAI-flavor request, minus the path: the path
     /// (/chat/completions, ...) goes between `url_prefix` and `url_suffix`.
@@ -346,10 +387,24 @@ impl Deployment {
             input_per_1m: self.input_per_1m,
             output_per_1m: self.output_per_1m,
             cached_input_per_1m: self.cached_input_per_1m,
+            tier: self.tier,
+            weight: self.weight,
             health: self.health.clone(),
             url_prefix: self.url_prefix.clone(),
             url_suffix: self.url_suffix.clone(),
         }
+    }
+}
+
+impl Backend for Arc<Deployment> {
+    fn tier(&self) -> u32 {
+        self.tier
+    }
+    fn weight(&self) -> u32 {
+        self.weight
+    }
+    fn health(&self) -> &Health {
+        &self.health
     }
 }
 
@@ -360,10 +415,10 @@ pub struct Config {
     pub version: i64,
     pub group: WireGroup,
     pub keys: HashMap<[u8; 32], Arc<Key>>,
-    /// Exact model names → deployments in routing order.
-    pub models: HashMap<String, Arc<[Arc<Deployment>]>>,
+    /// Exact model names → their deployments and routing.
+    pub models: HashMap<String, Model>,
     /// Prefix patterns ("claude-*"), longest prefix first.
-    pub patterns: Vec<(String, Arc<[Arc<Deployment>]>)>,
+    pub patterns: Vec<(String, Model)>,
     /// Exact names in order, for /v1/models.
     pub names: Vec<String>,
     pub prices: HashMap<String, Price>,
@@ -375,11 +430,19 @@ pub struct Config {
     pub data_rule: crate::telemetry::DataRule,
 }
 
+/// A model name's backends, in base order with tiers ascending, and how
+/// requests are spread over them.
+pub struct Model {
+    pub deployments: Arc<[Arc<Deployment>]>,
+    pub routing: Routing,
+}
+
 /// What a requested model name resolves to.
 pub struct Resolved {
     /// The name or pattern it matched, for the allowlist.
     pub alias: String,
     pub deployments: Arc<[Arc<Deployment>]>,
+    pub routing: Routing,
 }
 
 impl Config {
@@ -465,6 +528,8 @@ impl Config {
                 input_per_1m: d.input_per_1m,
                 output_per_1m: d.output_per_1m,
                 cached_input_per_1m: d.cached_input_per_1m,
+                tier: d.tier.clamp(0, u32::MAX as i64) as u32,
+                weight: d.weight.clamp(0, u32::MAX as i64) as u32,
                 url_prefix,
                 url_suffix,
                 model_name: d.model_name.clone(),
@@ -479,13 +544,18 @@ impl Config {
         let mut models = HashMap::new();
         let mut patterns = Vec::new();
         let mut names = Vec::new();
-        for (name, list) in by_model {
-            let list: Arc<[Arc<Deployment>]> = list.into();
+        for (name, mut list) in by_model {
+            // Already so as sent; stable, so the base order holds inside a tier.
+            list.sort_by_key(|d| d.tier);
+            let model = Model {
+                deployments: list.into(),
+                routing: w.routing.get(&name).map(WireRouting::routing).unwrap_or_default(),
+            };
             if let Some(prefix) = name.strip_suffix('*') {
-                patterns.push((prefix.to_string(), list));
+                patterns.push((prefix.to_string(), model));
             } else {
                 names.push(name.clone());
-                models.insert(name, list);
+                models.insert(name, model);
             }
         }
         patterns.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
@@ -513,14 +583,15 @@ impl Config {
         if name.ends_with('*') {
             return None;
         }
-        if let Some(ds) = self.models.get(name) {
-            return Some(Resolved { alias: name.to_string(), deployments: ds.clone() });
+        if let Some(m) = self.models.get(name) {
+            return Some(Resolved { alias: name.to_string(), deployments: m.deployments.clone(), routing: m.routing });
         }
-        let (prefix, ds) = self.patterns.iter().find(|(p, _)| name.starts_with(p.as_str()))?;
+        let (prefix, m) = self.patterns.iter().find(|(p, _)| name.starts_with(p.as_str()))?;
+        let (ds, routing) = (&m.deployments, m.routing);
         let rest = &name[prefix.len()..];
         let alias = format!("{prefix}*");
         if !ds.iter().any(|d| d.upstream_name.ends_with('*')) {
-            return Some(Resolved { alias, deployments: ds.clone() });
+            return Some(Resolved { alias, deployments: ds.clone(), routing });
         }
         let mut out = Vec::with_capacity(ds.len());
         for d in ds.iter() {
@@ -541,13 +612,15 @@ impl Config {
                 None => out.push(d.clone()),
             }
         }
-        Some(Resolved { alias, deployments: out.into() })
+        Some(Resolved { alias, deployments: out.into(), routing })
     }
 
     /// Whether every deployment of a model forwards the caller's own
     /// credential, so callers without one shouldn't see it.
     pub fn caller_credential_only(&self, name: &str) -> bool {
-        self.models.get(name).is_some_and(|ds| ds.iter().all(|d| d.provider.auth_mode == AuthMode::OAuthPassthrough))
+        self.models
+            .get(name)
+            .is_some_and(|m| m.deployments.iter().all(|d| d.provider.auth_mode == AuthMode::OAuthPassthrough))
     }
 }
 
@@ -668,6 +741,51 @@ mod tests {
         assert!(!k.model_allowed(&["m2"]));
         assert!(c.resolve("claude-*").is_none());
         assert!(c.resolve("nope").is_none());
+    }
+
+    // Before schema 4 there are no tiers, weights or routing: the list order
+    // as sent, every backend weight 1, the default routing.
+    #[test]
+    fn a_config_without_routing_keeps_the_list_order() {
+        let c = wire(CFG);
+        let r = c.resolve("m1").unwrap();
+        assert_eq!(r.routing, Routing::DEFAULT);
+        assert!(r.deployments.iter().all(|d| d.tier == 0 && d.weight == 1));
+        assert_eq!(c.resolve("claude-x").unwrap().routing, Routing::DEFAULT);
+    }
+
+    #[test]
+    fn reads_tiers_weights_and_routing() {
+        let mut v: serde_json::Value = serde_json::from_str(CFG).unwrap();
+        v["schema"] = 4.into();
+        v["deployments"] = serde_json::json!([
+            {"id": "d1", "provider_id": "p1", "model_name": "claude-*", "upstream_name": "claude-*", "tier": 0, "weight": 0},
+            {"id": "r1", "provider_id": "p1", "model_name": "m1", "upstream_name": "a", "tier": 1, "weight": 3},
+            {"id": "r2", "provider_id": "p1", "model_name": "m1", "upstream_name": "b", "tier": 0, "weight": 7},
+            {"id": "r3", "provider_id": "p2", "model_name": "m1", "upstream_name": "c", "tier": 0},
+            {"id": "r4", "provider_id": "p1", "model_name": "m1", "upstream_name": "d", "tier": -1, "weight": -5}
+        ]);
+        v["routing"] = serde_json::json!({
+            "m1": {"strategy": "weighted", "failover": true, "max_attempts": 2},
+            "claude-*": {"strategy": "fastest", "failover": false, "max_attempts": 0},
+            "gone": {"strategy": "least_busy", "failover": true, "max_attempts": 0}
+        });
+        let c = Config::build(serde_json::from_value(v.clone()).unwrap()).unwrap();
+        let r = c.resolve("m1").unwrap();
+        let got: Vec<(&str, u32, u32)> = r.deployments.iter().map(|d| (d.id.as_str(), d.tier, d.weight)).collect();
+        // out of range clamped, then sorted by tier with the order sent kept inside one
+        assert_eq!(got, [("r2", 0, 7), ("r3", 0, 1), ("r4", 0, 0), ("r1", 1, 3)]);
+        assert_eq!(r.routing, Routing { strategy: Strategy::Weighted, failover: true, max_attempts: 2 });
+        let r = c.resolve("claude-sonnet").unwrap();
+        assert_eq!(r.routing, Routing { strategy: Strategy::Fastest, failover: false, max_attempts: 0 });
+        assert_eq!(
+            (r.deployments[0].tier, r.deployments[0].weight),
+            (0, 0),
+            "kept when the upstream name is filled in"
+        );
+
+        v["schema"] = (SCHEMA + 1).into();
+        assert!(Config::build(serde_json::from_value(v).unwrap()).is_err());
     }
 
     #[test]

@@ -3,9 +3,12 @@
 //! as long as the upstream's Retry-After asks if that is longer. State lives
 //! in atomics on an Arc each config version shares, so the hot path takes no
 //! lock and a config reload doesn't forget who is down.
+//!
+//! The same record holds what the routing strategies read: requests in
+//! flight, and how long the upstream takes to answer.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -14,10 +17,36 @@ use crate::now_ms;
 const BASE: Duration = Duration::from_secs(30);
 const MAX: Duration = Duration::from_secs(300);
 
-#[derive(Default)]
+/// A latency estimate older than this says nothing about the upstream now.
+pub const FRESH_MS: i64 = 120_000;
+/// How long an upstream without a fresh estimate waits between probes.
+pub const PROBE_EVERY_MS: i64 = 10_000;
+
+/// No estimate yet: a NaN no sample can produce.
+const NONE: u64 = u64::MAX;
+
 pub struct Health {
     failures: AtomicU32,
     until_ms: AtomicI64,
+    in_flight: AtomicU32,
+    /// Per class (0 non-stream, 1 stream): the time to response headers in
+    /// ms, an EWMA stored as f64 bits, and when it was last sampled.
+    est: [AtomicU64; 2],
+    sampled_ms: [AtomicI64; 2],
+    probe_ms: [AtomicI64; 2],
+}
+
+impl Default for Health {
+    fn default() -> Health {
+        Health {
+            failures: AtomicU32::new(0),
+            until_ms: AtomicI64::new(0),
+            in_flight: AtomicU32::new(0),
+            est: [AtomicU64::new(NONE), AtomicU64::new(NONE)],
+            sampled_ms: Default::default(),
+            probe_ms: Default::default(),
+        }
+    }
 }
 
 impl Health {
@@ -41,6 +70,61 @@ impl Health {
             d = ra;
         }
         self.until_ms.store(now_ms() + d.as_millis() as i64, Ordering::Relaxed);
+    }
+
+    /// Count an upstream attempt as in flight until the guard is dropped.
+    pub fn busy(self: &Arc<Self>) -> Busy {
+        self.in_flight.fetch_add(1, Ordering::Relaxed);
+        Busy(self.clone())
+    }
+
+    pub fn in_flight(&self) -> u32 {
+        self.in_flight.load(Ordering::Relaxed)
+    }
+
+    /// Record how long the upstream took to send its response headers.
+    pub fn sample(&self, stream: bool, ms: f64, now_ms: i64) {
+        let c = stream as usize;
+        let _ = self.est[c].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+            let next = if old == NONE { ms } else { 0.2 * ms + 0.8 * f64::from_bits(old) };
+            Some(next.to_bits())
+        });
+        self.sampled_ms[c].store(now_ms, Ordering::Relaxed);
+    }
+
+    /// The latency estimate for a class, when its last sample is fresh.
+    pub fn estimate(&self, stream: bool, now_ms: i64) -> Option<f64> {
+        let c = stream as usize;
+        let at = self.sampled_ms[c].load(Ordering::Relaxed);
+        if at == 0 || now_ms - at > FRESH_MS {
+            return None;
+        }
+        let bits = self.est[c].load(Ordering::Relaxed);
+        (bits != NONE).then(|| f64::from_bits(bits))
+    }
+
+    /// Whether an upstream without a fresh estimate may be probed now.
+    pub fn probe_due(&self, stream: bool, now_ms: i64) -> bool {
+        let at = self.probe_ms[stream as usize].load(Ordering::Relaxed);
+        at == 0 || now_ms - at > PROBE_EVERY_MS
+    }
+
+    /// Take the probe that is due: false when another request took it first,
+    /// so requests ordered at the same moment do not all probe one upstream.
+    pub fn probed(&self, stream: bool, now_ms: i64) -> bool {
+        let slot = &self.probe_ms[stream as usize];
+        let at = slot.load(Ordering::Relaxed);
+        (at == 0 || now_ms - at > PROBE_EVERY_MS)
+            && slot.compare_exchange(at, now_ms, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    }
+}
+
+/// One upstream attempt in flight: given back exactly once, when dropped.
+pub struct Busy(Arc<Health>);
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -76,5 +160,49 @@ mod tests {
         assert!(h.cooling(now + 3_500_000));
         h.ok();
         assert!(!h.cooling(now));
+    }
+
+    // Test vector 9: the first sample sets the estimate, later ones move it a
+    // fifth of the way; stream and non-stream are kept apart.
+    #[test]
+    fn latency_is_an_ewma_per_class() {
+        let h = Health::default();
+        let now = 1_000_000;
+        assert_eq!(h.estimate(false, now), None);
+        h.sample(false, 100.0, now);
+        assert_eq!(h.estimate(false, now), Some(100.0));
+        h.sample(false, 200.0, now);
+        assert!((h.estimate(false, now).unwrap() - 120.0).abs() < 1e-9);
+        assert_eq!(h.estimate(true, now), None, "a non-stream sample is no stream estimate");
+        h.sample(true, 50.0, now);
+        assert_eq!(h.estimate(true, now), Some(50.0));
+        assert!((h.estimate(false, now).unwrap() - 120.0).abs() < 1e-9);
+        // stale after two minutes
+        assert!(h.estimate(false, now + FRESH_MS).is_some());
+        assert_eq!(h.estimate(false, now + FRESH_MS + 1), None);
+    }
+
+    #[test]
+    fn probes_are_spaced() {
+        let h = Health::default();
+        let now = 1_000_000;
+        assert!(h.probe_due(false, now));
+        assert!(h.probed(false, now));
+        assert!(!h.probed(false, now), "taken once");
+        assert!(!h.probe_due(false, now + PROBE_EVERY_MS));
+        assert!(h.probe_due(true, now), "per class");
+        assert!(h.probe_due(false, now + PROBE_EVERY_MS + 1));
+    }
+
+    #[test]
+    fn busy_is_given_back_once() {
+        let h = Arc::new(Health::default());
+        let a = h.busy();
+        let b = h.busy();
+        assert_eq!(h.in_flight(), 2);
+        drop(a);
+        assert_eq!(h.in_flight(), 1);
+        drop(b);
+        assert_eq!(h.in_flight(), 0);
     }
 }

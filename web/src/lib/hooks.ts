@@ -22,6 +22,7 @@ import type {
   FlowEdgeRow,
   LiveMetrics,
   Me,
+  ModelRouting,
   Node,
   NodesResponse,
   NodesHistoryResponse,
@@ -386,6 +387,7 @@ export function useDeployments(enabled = true) {
       (await api.get<Deployment[]>("/api/deployments")).map((d) => ({
         ...d,
         priority: num(d.priority),
+        weight: d.weight == null ? 1 : num(d.weight),
         input_per_1m: d.input_per_1m == null ? null : num(d.input_per_1m),
         output_per_1m: d.output_per_1m == null ? null : num(d.output_per_1m),
         cached_input_per_1m:
@@ -396,19 +398,47 @@ export function useDeployments(enabled = true) {
 export const useCreateDeployment = () =>
   useInvalidatingMutation(
     (b: Record<string, unknown>) => api.post("/api/deployments", b),
-    [["deployments"]],
+    [["deployments"], ["model-routing"]],
   );
 export const useUpdateDeployment = () =>
   useInvalidatingMutation(
     ({ id, ...b }: { id: string } & Record<string, unknown>) =>
       api.patch(`/api/deployments/${id}`, b),
-    [["deployments"]],
+    [["deployments"], ["model-routing"]],
   );
 export const useDeleteDeployment = () =>
   useInvalidatingMutation(
     (id: string) => api.del(`/api/deployments/${id}`),
-    [["deployments"]],
+    [["deployments"], ["model-routing"]],
   );
+
+/** Routing settings of the models that have a row; the others use the defaults. */
+export function useModelRouting(enabled = true) {
+  return useQuery({
+    queryKey: ["model-routing"],
+    enabled,
+    queryFn: async () =>
+      (await api.get<ModelRouting[]>("/api/model-routing")).map((r) => ({
+        ...r,
+        max_attempts: r.max_attempts == null ? null : num(r.max_attempts),
+      })),
+  });
+}
+export function useSetModelRouting() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (b: ModelRouting) => api.put<ModelRouting>("/api/model-routing", b),
+    onSuccess: (row) => {
+      // Write the stored row in first so a control bound to it does not flash its old value while the refetch runs.
+      qc.setQueryData<ModelRouting[]>(["model-routing"], (old) => [
+        ...(old ?? []).filter((r) => r.model_name !== row.model_name),
+        { ...row, max_attempts: row.max_attempts == null ? null : num(row.max_attempts) },
+      ]);
+      qc.invalidateQueries({ queryKey: ["model-routing"] });
+      qc.invalidateQueries({ queryKey: ["deployments"] });
+    },
+  });
+}
 
 // ── Workspaces ──────────────────────────────────────────────────
 export function useWorkspaces(enabled = true) {
