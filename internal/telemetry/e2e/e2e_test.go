@@ -197,9 +197,22 @@ func TestLangfuseV4(t *testing.T) {
 	raw, _ := json.Marshal(o)
 	// Usage buckets don't overlap: 1200 input tokens of which 1000 cache reads.
 	for _, want := range []string{`"model":"claude-sonnet-5-5"`, "what is 2+2?", "answer briefly", `\"4\"`,
-		`"cache_read_input_tokens":1000`, `"input":200`, `"output":80`, `"totalCost":0.01`, `"timeToFirstToken":0.25`} {
+		`"cache_read_input_tokens":1000`, `"input":200`, `"output":80`, `"totalCost":0.01`} {
 		if !strings.Contains(string(raw), want) {
 			t.Errorf("observation lacks %s: %s", want, raw)
 		}
+	}
+	// Time to first token, from the two times it is derived from: Langfuse
+	// stopped returning the derived field in these field groups.
+	at := func(field string) time.Time {
+		s, _ := o[field].(string)
+		v, err := time.Parse(time.RFC3339Nano, s)
+		if err != nil {
+			t.Errorf("%s %q: %v", field, s, err)
+		}
+		return v
+	}
+	if ttft := at("completionStartTime").Sub(at("startTime")); ttft != 250*time.Millisecond {
+		t.Errorf("time to first token %v, want 250ms: %s", ttft, raw)
 	}
 }
