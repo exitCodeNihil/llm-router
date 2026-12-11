@@ -66,7 +66,7 @@ function UnservedBadge({ node }: { node: Node }) {
 }
 
 const IGNORES_ROUTING_HELP =
-  "This gateway is older than 0.5 and ignores routing strategies and On error settings. It tries backends in list order until it is upgraded.";
+  "This gateway is older than 0.4.2 and ignores routing strategies and On error settings. It tries backends in list order until it is upgraded.";
 
 function IgnoresRoutingBadge() {
   return (
