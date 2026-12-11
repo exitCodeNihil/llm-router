@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.4.2](https://github.com/exitCodeNihil/llm-router/compare/v0.4.1...v0.4.2) (2026-12-11)
+
+
+### Features
+
+* routing strategies and failover settings per model ([#27](https://github.com/exitCodeNihil/llm-router/issues/27)) ([5eba6b4](https://github.com/exitCodeNihil/llm-router/commit/5eba6b486fafc57814b73746b8231a7c26043dc5))
+
+
+### Bug Fixes
+
+* **console:** name 0.4.2 as the first gateway with routing ([#29](https://github.com/exitCodeNihil/llm-router/issues/29)) ([ff951c7](https://github.com/exitCodeNihil/llm-router/commit/ff951c735ea84a0744c0a1c2abd210dac89abfe9))
+
 ## [0.4.1](https://github.com/exitCodeNihil/llm-router/compare/v0.4.0...v0.4.1) (2026-11-17)
 
 
