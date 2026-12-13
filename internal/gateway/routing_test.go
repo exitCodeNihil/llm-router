@@ -210,6 +210,7 @@ func TestOrderFastestProbes(t *testing.T) {
 	if got := e.order(ds, "fastest", false); got != "BA" {
 		t.Fatalf("first request: %s, want the unsampled B probed first", got)
 	}
+	e.reg.get("B").sent(false, start)
 	for _, s := range []int{0, 1, 5, 10} {
 		e.now = start.Add(time.Duration(s) * time.Second)
 		if got := e.order(ds, "fastest", false); got != "AB" {
@@ -238,6 +239,62 @@ func TestOrderFastestProbes(t *testing.T) {
 	}
 	if got := e.order(ds, "fastest", false); got != "BA" {
 		t.Fatalf("stale A after its probe: %s, want the known B first", got)
+	}
+}
+
+// A probe whose request was refused before any upstream was tried goes to
+// another request after a second, not after ten.
+func TestOrderFastestProbeNeverSent(t *testing.T) {
+	e := newOrderEnv(9)
+	ds := []*snapshot.Deployment{backend("A", 0, 1), backend("B", 0, 1)}
+	start := e.now
+	e.reg.get("A").observe(false, 100*time.Millisecond, start)
+	if got := e.order(ds, "fastest", false); got != "BA" {
+		t.Fatalf("first request: %s, want B probed first", got)
+	}
+	e.now = start.Add(probeGrace)
+	if got := e.order(ds, "fastest", false); got != "AB" {
+		t.Fatalf("within the grace: %s, want AB", got)
+	}
+	e.now = start.Add(probeGrace + time.Millisecond)
+	if got := e.order(ds, "fastest", false); got != "BA" {
+		t.Fatalf("unsent probe not given again: %s", got)
+	}
+	e.reg.get("B").sent(false, e.now)
+	e.now = start.Add(5 * time.Second)
+	if got := e.order(ds, "fastest", false); got != "AB" {
+		t.Fatalf("sent probe: %s, want the usual wait", got)
+	}
+}
+
+// A backend that answers 4xx gives no sample: its next probe waits two
+// minutes, per class.
+func TestOrderFastestRefusedProbe(t *testing.T) {
+	e := newOrderEnv(9)
+	ds := []*snapshot.Deployment{backend("A", 0, 1), backend("B", 0, 1)}
+	start := e.now
+	keepA := func() { e.reg.get("A").observe(false, 100*time.Millisecond, e.now) }
+	keepA()
+	if got := e.order(ds, "fastest", false); got != "BA" {
+		t.Fatalf("first request: %s, want B probed first", got)
+	}
+	b := e.reg.get("B")
+	b.sent(false, start)
+	b.refused(false, start)
+	for _, s := range []int{11, 60, 120} {
+		e.now = start.Add(time.Duration(s) * time.Second)
+		keepA()
+		if got := e.order(ds, "fastest", false); got != "AB" {
+			t.Fatalf("%ds after the refusal: %s, want AB", s, got)
+		}
+	}
+	e.now = start.Add(estimateMaxAge + time.Millisecond)
+	keepA()
+	if got := e.order(ds, "fastest", false); got != "BA" {
+		t.Fatalf("after two minutes: %s, want B probed again", got)
+	}
+	if _, due := b.probeDue(latencyClass(true), start); !due {
+		t.Fatal("the stream class was not refused: its probe stays due")
 	}
 }
 

@@ -56,7 +56,7 @@ Give several models the same **Model name** (the same model on Vertex and OpenRo
 | **Cheapest first** (default) | Lowest list price first, unpriced last |
 | **Weighted** | Random, in proportion to each backend's weight |
 | **Least busy** | Fewest requests in flight first |
-| **Fastest** | Lowest recent time to the start of a response. Backends within 10% of the best share traffic. A backend with no measurement in the last 2 minutes is tried once to measure it |
+| **Fastest** | Lowest recent time to the start of a response. Backends within 10% of the best share traffic. A backend with no measurement in the last 2 minutes is tried once to measure it, and again after 2 minutes if it answers that request with a 4xx error |
 
 A request moves to the next tier only after every backend in the current tier has failed. It moves
 on at a connection error, 429 or 5xx before anything has streamed, and skips a failing backend for

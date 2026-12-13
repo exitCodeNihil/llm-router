@@ -40,6 +40,9 @@ IMAGE      ?= llm-router:dev
 GATEWAY_IMAGE ?= llm-router-gateway:dev
 DB_NAME    ?= llmrouter
 DB_SERVICE ?= postgres
+# Through compose, so another project's container with "postgres" in its name
+# is never the one checked, opened or reset.
+DB_EXEC    := $(COMPOSE) -f $(DEV_STACK) exec -T $(DB_SERVICE)
 
 GO_SOURCES := $(shell find . -name '*.go' -not -path './web/node_modules/*' 2>/dev/null)
 
@@ -207,25 +210,25 @@ stack-logs: ## Follow dev stack logs
 # The gateway creates its own tables on startup but cannot create the database
 # itself, so block until Postgres is actually accepting connections.
 db-wait: ## Wait until Postgres is ready (starts the stack if it is not running)
-	@if ! $(ENGINE) exec $$($(ENGINE) ps -q -f name=$(DB_SERVICE) | head -1) pg_isready -U $(DB_NAME) >/dev/null 2>&1; then \
+	@if ! $(DB_EXEC) pg_isready -U $(DB_NAME) >/dev/null 2>&1; then \
 	  echo "  Postgres not ready — starting the dev stack…"; \
 	  $(COMPOSE) -f $(DEV_STACK) up -d $(DB_SERVICE) >/dev/null; \
 	fi
 	@for i in $$(seq 1 60); do \
-	  $(ENGINE) exec $$($(ENGINE) ps -q -f name=$(DB_SERVICE) | head -1) pg_isready -U $(DB_NAME) >/dev/null 2>&1 && exit 0; \
+	  $(DB_EXEC) pg_isready -U $(DB_NAME) >/dev/null 2>&1 && exit 0; \
 	  sleep 1; \
 	done; \
 	echo "  ✗ Postgres did not become ready; try: make stack-logs"; exit 1
 
 db-shell: ## psql into the gateway database
-	@$(ENGINE) exec -it $$($(ENGINE) ps -q -f name=$(DB_SERVICE) | head -1) psql -U $(DB_NAME) -d $(DB_NAME)
+	@$(COMPOSE) -f $(DEV_STACK) exec $(DB_SERVICE) psql -U $(DB_NAME) -d $(DB_NAME)
 
 # Destructive: drops every table so the next start replays all migrations from
 # scratch. Useful for verifying migrations and for a clean slate.
 db-reset: db-wait ## DESTRUCTIVE: drop and recreate the gateway schema
 	@printf "  This deletes ALL data in the '$(DB_NAME)' database. Continue? [y/N] "; \
 	  read ans; [ "$$ans" = "y" ] || { echo "  aborted"; exit 1; }
-	@$(ENGINE) exec $$($(ENGINE) ps -q -f name=$(DB_SERVICE) | head -1) \
+	@$(DB_EXEC) \
 	  psql -U $(DB_NAME) -d $(DB_NAME) -c 'DROP SCHEMA public CASCADE; CREATE SCHEMA public;' >/dev/null
 	@echo "  schema dropped — migrations replay on the next gateway start"
 

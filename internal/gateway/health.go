@@ -100,8 +100,34 @@ type backendStats struct {
 	est [2]atomic.Uint64
 	// sampled and probeAt are unix nanos of the last sample and the last probe
 	// of an unsampled backend under the fastest strategy; 0 means never.
+	// sentAt is the last request sent: a probe is used once sentAt reaches it.
 	sampled [2]atomic.Int64
 	probeAt [2]atomic.Int64
+	sentAt  [2]atomic.Int64
+}
+
+// probeDue reports whether an unsampled backend may be probed now, with the
+// probeAt value to swap out when taking the probe.
+func (s *backendStats) probeDue(c int, now time.Time) (at int64, due bool) {
+	at = s.probeAt[c].Load()
+	since := now.UnixNano() - at
+	return at, at == 0 || since > int64(probeEvery) ||
+		(s.sentAt[c].Load() < at && since > int64(probeGrace))
+}
+
+// sent notes a request going out to the backend.
+func (s *backendStats) sent(stream bool, now time.Time) {
+	s.sentAt[latencyClass(stream)].Store(now.UnixNano())
+}
+
+// refused notes a 4xx answer, which is no latency sample. The next probe
+// waits as long as an estimate would last, so a backend that refuses every
+// request (wrong key, unknown model) is not put first every ten seconds.
+func (s *backendStats) refused(stream bool, now time.Time) {
+	c := latencyClass(stream)
+	at := now.Add(estimateMaxAge - probeEvery).UnixNano()
+	s.probeAt[c].Store(at)
+	s.sentAt[c].Store(at)
 }
 
 // observe adds one latency sample: the first sets the estimate, later ones

@@ -419,6 +419,7 @@ func tryInOrder(ctx context.Context, deployments []*snapshot.Deployment, rt snap
 		st := backends.get(d.ID)
 		st.inFlight.Add(1)
 		sentAt := time.Now()
+		st.sent(stream, sentAt)
 		res, err := provider.Client.Do(req)
 		if timedOut := !timer.Stop(); err != nil || timedOut {
 			cancel()
@@ -437,9 +438,10 @@ func tryInOrder(ctx context.Context, deployments []*snapshot.Deployment, rt snap
 			}
 			continue
 		}
-		if res.StatusCode < 400 {
-			now := time.Now()
+		if now := time.Now(); res.StatusCode < 400 {
 			st.observe(stream, now.Sub(sentAt), now)
+		} else if res.StatusCode < 500 && res.StatusCode != http.StatusTooManyRequests {
+			st.refused(stream, now)
 		}
 		res.Body = &attemptBody{ReadCloser: res.Body, cancel: cancel, st: st}
 		if res.StatusCode == http.StatusTooManyRequests || res.StatusCode >= 500 {

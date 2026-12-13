@@ -15,6 +15,10 @@ const (
 	// probeEvery spaces the probes of one unsampled backend, so a slow new
 	// backend isn't put first on every request until it answers.
 	probeEvery = 10 * time.Second
+	// probeGrace is how long a probe that was picked may take to be sent. One
+	// that was not sent by then, because its request was refused before any
+	// upstream was tried, is given to another request.
+	probeGrace = time.Second
 	// fastestBand: backends within this factor of the best estimate count as
 	// equally fast and share the traffic.
 	fastestBand = 1.10
@@ -127,8 +131,7 @@ func orderFastest(t []*snapshot.Deployment, stream bool, now time.Time, intN fun
 	// swap claims it, so requests at the same moment don't all probe it.
 	probe := -1
 	for i, r := range unknown {
-		at := r.st.probeAt[c].Load()
-		if (at == 0 || now.UnixNano()-at > int64(probeEvery)) && r.st.probeAt[c].CompareAndSwap(at, now.UnixNano()) {
+		if at, due := r.st.probeDue(c, now); due && r.st.probeAt[c].CompareAndSwap(at, now.UnixNano()) {
 			probe = i
 			break
 		}

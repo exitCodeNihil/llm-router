@@ -1117,6 +1117,7 @@ async fn try_deployments(
         // Dropped with the attempt, unless its response goes to the client.
         let busy = d.health.busy();
         let start = Instant::now();
+        d.health.sent(stream, now_ms());
         let resp = match tokio::time::timeout(d.timeout, upstream_client().request(req)).await {
             Err(_) => {
                 d.health.fail(None);
@@ -1140,6 +1141,8 @@ async fn try_deployments(
         if s < 400 {
             let ms = start.elapsed().as_secs_f64() * 1000.0;
             d.health.sample(stream, ms, now_ms());
+        } else if s < 500 && s != 429 {
+            d.health.refused(stream, now_ms());
         }
         if s == 429 || s >= 500 {
             // A pass-through 429 is the caller's own plan limit, not a sick

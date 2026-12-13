@@ -423,6 +423,7 @@ mod tests {
         ds[2].health.sample(false, 300.0, NOW);
         let r = routing(Strategy::Fastest);
         assert_eq!(names(&ds, r, &mut rng), ["B", "A", "C"]);
+        ds[1].health.sent(false, NOW);
         for t in (1..=10).map(|s| NOW + s * 1000) {
             assert_eq!(names_at(&ds, r, false, t, &mut rng), ["A", "C", "B"], "at +{}ms", t - NOW);
         }
