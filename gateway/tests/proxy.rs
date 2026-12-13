@@ -19,6 +19,8 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
 const KEY: &str = "llmr_testkey";
+/// A key created with a custom value: no llmr_ prefix, and shaped like a JWT.
+const CUSTOM_KEY: &str = "sk-old.platform.key-0123456789";
 
 /// What a stub upstream answers with.
 #[derive(Clone, Copy)]
@@ -91,18 +93,29 @@ async fn upstream(reply: Reply) -> (String, Arc<AtomicUsize>) {
     (url, hits)
 }
 
-/// A base URL nothing listens on.
+/// A base URL where every request fails: connections are closed unanswered.
+/// The port stays taken, since a freed one can go to another test's listener,
+/// whose answer would then be this upstream's.
 async fn dead_upstream() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    format!("http://{}", listener.local_addr().unwrap())
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((conn, _)) = listener.accept().await {
+            drop(conn)
+        }
+    });
+    url
 }
 
 /// A gateway serving `model` from these deployments, in order: (base URL,
 /// flavor, auth mode). Returns its base URL.
 async fn gateway(model: &str, deployments: &[(&str, &str, &str)]) -> String {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let digest = ring::digest::digest(&ring::digest::SHA256, KEY.as_bytes());
-    let hash: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    let hex = |key: &str| -> String {
+        let digest = ring::digest::digest(&ring::digest::SHA256, key.as_bytes());
+        digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+    };
+    let (hash, custom) = (hex(KEY), hex(CUSTOM_KEY));
     // Cooldowns are kept per deployment id for the whole process, so each
     // gateway gets its own ids: one test's failed deployment must not be
     // cooling in another's.
@@ -124,7 +137,7 @@ async fn gateway(model: &str, deployments: &[(&str, &str, &str)]) -> String {
     }
     let wire: Wire = serde_json::from_value(json!({
         "schema": 1, "version": 1, "group": {"id": "g", "name": "g"},
-        "keys": [{"hash": hash, "id": "k"}], "providers": providers, "deployments": deps,
+        "keys": [{"hash": hash, "id": "k"}, {"hash": custom, "id": "k2"}], "providers": providers, "deployments": deps,
     }))
     .unwrap();
     let st: &'static State = Box::leak(Box::new(State {
@@ -297,6 +310,27 @@ async fn unreachable_provider_is_recorded() {
         assert_eq!(events.len(), 1, "{path}");
         assert_eq!((events[0].status_code, events[0].error_code), (500, "internal_error"), "{path}");
     }
+}
+
+/// A key with a custom value works without the llmr_ prefix, in every header
+/// a key is read from, even when it is shaped like an identity token.
+#[tokio::test]
+async fn a_custom_key_value_is_accepted() {
+    let (up, hits) = upstream(Reply { status: 200, flavor: "openai", headers: &[] }).await;
+    let gw = gateway("custom-key", &[(&up, "openai", "none")]).await;
+    for (header, value) in [
+        ("authorization", format!("Bearer {CUSTOM_KEY}")),
+        ("x-api-key", CUSTOM_KEY.into()),
+        ("x-llmr-key", CUSTOM_KEY.into()),
+    ] {
+        let req = Request::post(format!("{gw}/v1/chat/completions"))
+            .header(header, value)
+            .body(Full::new(Bytes::from(json!({"model": "custom-key", "messages": []}).to_string())))
+            .unwrap();
+        let resp = server::https_client(1).request(req).await.unwrap();
+        assert_eq!(resp.status(), 200, "{header}");
+    }
+    assert_eq!(hits.load(Ordering::Relaxed), 3);
 }
 
 /// A JWT goes to identity-token verification, not the key lookup; with no

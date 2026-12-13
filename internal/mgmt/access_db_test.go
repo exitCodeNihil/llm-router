@@ -526,3 +526,76 @@ func TestKeyRotation(t *testing.T) {
 }
 
 func sha256Of(s string) [32]byte { return sha256.Sum256([]byte(s)) }
+
+// TestCustomKeyValue: with the flag on, an admin creates a key with a value
+// they supply, and nobody else does.
+func TestCustomKeyValue(t *testing.T) {
+	e := newAccessEnv(t)
+	owner := e.user("member")
+	ownerC := e.signIn(owner)
+	secret := "sk-old-platform-" + e.run + "-0123456789"
+	body := func(key string) string {
+		return `{"name":"custom-` + e.run + `","user_id":"` + owner + `","key":"` + key + `"}`
+	}
+	custom := func(as any) bool {
+		var me struct {
+			CustomKeys bool `json:"custom_keys"`
+		}
+		json.Unmarshal(e.do("GET", "/api/me", "", as).Body.Bytes(), &me)
+		return me.CustomKeys
+	}
+
+	if w := e.do("POST", "/api/keys", body(secret), "admin"); w.Code != http.StatusForbidden {
+		t.Fatalf("flag off: %d %s", w.Code, w.Body.String())
+	}
+	if custom("admin") {
+		t.Error("flag off: /api/me offers custom keys")
+	}
+	e.m.AllowCustomKeys = true
+	if !custom("admin") || custom(ownerC) {
+		t.Error("/api/me should offer custom keys to the admin only")
+	}
+	if w := e.do("POST", "/api/keys", body(secret), ownerC); w.Code != http.StatusForbidden {
+		t.Errorf("member: %d %s", w.Code, w.Body.String())
+	}
+	if w := e.do("POST", "/api/keys", body("too-short"), "admin"); w.Code != http.StatusBadRequest {
+		t.Errorf("short value: %d %s", w.Code, w.Body.String())
+	}
+	w := e.do("POST", "/api/keys", body(secret), "admin")
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create: %d %s", w.Code, w.Body.String())
+	}
+	var created struct{ ID, Key string }
+	json.Unmarshal(w.Body.Bytes(), &created)
+	if created.Key != secret {
+		t.Errorf("returned key %q", created.Key)
+	}
+	var prefix string
+	e.st.Pool.QueryRow(e.ctx, `SELECT key_prefix FROM api_keys WHERE id=$1`, created.ID).Scan(&prefix)
+	if prefix != secret[:8] {
+		t.Errorf("prefix %q", prefix)
+	}
+	s, err := (&snapshot.Builder{Pool: e.st.Pool, EncryptionKey: accessKey}).Build(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id := auth.ResolveKey(s, secret); id == nil || id.Key.ID != created.ID {
+		t.Error("the custom value does not authenticate")
+	}
+	if w := e.do("POST", "/api/keys", body(secret), "admin"); w.Code != http.StatusConflict {
+		t.Errorf("same value again: %d %s", w.Code, w.Body.String())
+	}
+	// Rotated away with a grace period, the value is still somebody's key.
+	if w := e.do("POST", "/api/keys/"+created.ID+"/rotate", `{"grace_hours":1}`, "admin"); w.Code != http.StatusOK {
+		t.Fatalf("rotate: %d %s", w.Code, w.Body.String())
+	}
+	if w := e.do("POST", "/api/keys", body(secret), "admin"); w.Code != http.StatusConflict {
+		t.Errorf("value in its grace period: %d %s", w.Code, w.Body.String())
+	}
+	// A key without a value is generated as before.
+	w = e.do("POST", "/api/keys", `{"name":"gen-`+e.run+`","user_id":"`+owner+`"}`, ownerC)
+	json.Unmarshal(w.Body.Bytes(), &created)
+	if w.Code != http.StatusCreated || !strings.HasPrefix(created.Key, auth.KeyPrefix) {
+		t.Errorf("generated key: %d %q", w.Code, created.Key)
+	}
+}

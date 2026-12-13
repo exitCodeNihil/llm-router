@@ -56,6 +56,9 @@ type Config struct {
 	// UsageClientIP stores each request's client address with its usage.
 	// Off by default: the address is personal data.
 	UsageClientIP bool
+	// AllowCustomKeys lets an admin create an API key with a value they
+	// supply, to move clients over from another platform without new keys.
+	AllowCustomKeys bool
 	// TelemetryConcurrency is how many batches each telemetry destination is
 	// sent at once; TelemetryDrain how long a shutdown keeps delivering.
 	TelemetryConcurrency int
@@ -129,6 +132,11 @@ func Load(args []string) (*Config, error) {
 	if v := os.Getenv("LLMR_USAGE_CLIENT_IP"); v != "" {
 		if c.UsageClientIP, err = strconv.ParseBool(v); err != nil {
 			return nil, fmt.Errorf("LLMR_USAGE_CLIENT_IP must be true or false")
+		}
+	}
+	if v := os.Getenv("LLMR_ALLOW_CUSTOM_KEYS"); v != "" {
+		if c.AllowCustomKeys, err = strconv.ParseBool(v); err != nil {
+			return nil, fmt.Errorf("LLMR_ALLOW_CUSTOM_KEYS must be true or false")
 		}
 	}
 	c.TelemetryConcurrency, c.TelemetryDrain = 4, 20*time.Second

@@ -228,6 +228,7 @@ function KeyForm({
 
   const canSelf = Boolean(me.user_id);
   const [name, setName] = useState(editing?.name ?? "");
+  const [customKey, setCustomKey] = useState("");
   const [ownerType, setOwnerType] = useState<OwnerType>(
     editing?.team_id
       ? "team"
@@ -312,7 +313,11 @@ function KeyForm({
           showToast({ body: "Choose an owner for the key", type: "error" });
           return;
         }
-        const res = await create.mutateAsync({ ...base, ...owner });
+        const res = await create.mutateAsync({
+          ...base,
+          ...owner,
+          ...(me.custom_keys && customKey.trim() ? { key: customKey.trim() } : {}),
+        });
         onSecret({
           key: (res as { key: string }).key,
           models: base.allowed_models,
@@ -342,6 +347,23 @@ function KeyForm({
           isRequired
           hasAutoFocus
         />
+
+        {!editing && me.custom_keys && (
+          <TextInput
+            label="Key value"
+            type="password"
+            value={customKey}
+            onChange={setCustomKey}
+            placeholder="Generated when blank"
+            isOptional
+            description="A key from another platform, so its clients keep working unchanged. 20 to 256 characters. Rotate it to a generated key once the move is done."
+            status={
+              customKey.trim() && customKey.trim().length < 20
+                ? { type: "error", message: "At least 20 characters" }
+                : undefined
+            }
+          />
+        )}
 
         {!editing && (
           <Selector

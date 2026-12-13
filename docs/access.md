@@ -24,6 +24,24 @@ older secret still stops at its own time. **Now** (grace 0) stops the old secret
 rotations, at once: use it when a key has leaked. An old secret never outlives the key's own expiry,
 and a disabled key serves none. Who may rotate a key is who may edit it.
 
+### Keys from another platform
+
+To move clients from another platform without handing out new keys, start the control plane with
+`LLMR_ALLOW_CUSTOM_KEYS=true` (chart: `allowCustomKeys: true`). An admin then sees **Key value** in
+the New key form, or sends `"key": "<value>"` to `POST /api/keys`, and the key is created with that
+value instead of a generated one. Without the setting the request is refused with a 403.
+
+- Only admins can do it. A value must be 20 to 256 printable ASCII characters without spaces, and a
+  value that is already a key (or still in a rotated key's grace period) is refused with a 409.
+- The value needs no `llmr_` prefix. Clients send it in the same headers as any key.
+- Only a hash is stored, as for generated keys, so the value cannot be read back. The list shows at
+  most its first 8 characters, and never more than a quarter of it.
+- Gateways must run this version or later: an older gateway refuses a key without the `llmr_`
+  prefix. Keys created this way keep working when the setting is turned off again; only creating
+  new ones stops.
+- A value from another platform is only as secret as that platform kept it. Once the clients have
+  moved, **Rotate** each key to a generated one and turn the setting off.
+
 ## Who may call which model
 
 **Allowed models** can be set on a team, a user and a key. Empty means everything.

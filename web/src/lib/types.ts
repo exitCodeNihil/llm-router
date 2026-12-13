@@ -13,6 +13,8 @@ export interface Me {
   ide_origin: string;
   /** Months individual requests are kept before they are deleted; 0 = for ever. */
   usage_retention_months: number;
+  /** This account may create a key with a value it supplies. */
+  custom_keys: boolean;
 }
 
 export interface User {
