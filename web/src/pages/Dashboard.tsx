@@ -354,7 +354,7 @@ function RecentRequests() {
           <Table
             data={(recent.data ?? []) as Array<UsageRecent & Record<string, unknown>>}
             columns={recentColumns}
-            idKey={(r) => `${r.ts}-${r.model_name}-${r.latency_ms}`}
+            idKey={(r) => `${r.request_id}-${r.ts}`}
             density="compact"
             dividers="rows"
             hasHover

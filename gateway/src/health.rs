@@ -21,6 +21,10 @@ const MAX: Duration = Duration::from_secs(300);
 pub const FRESH_MS: i64 = 120_000;
 /// How long an upstream without a fresh estimate waits between probes.
 pub const PROBE_EVERY_MS: i64 = 10_000;
+/// How long a probe that was picked may take to be sent. One that was not
+/// sent by then, because its request was refused before any upstream was
+/// tried, is given to another request.
+pub const PROBE_GRACE_MS: i64 = 1_000;
 
 /// No estimate yet: a NaN no sample can produce.
 const NONE: u64 = u64::MAX;
@@ -34,6 +38,8 @@ pub struct Health {
     est: [AtomicU64; 2],
     sampled_ms: [AtomicI64; 2],
     probe_ms: [AtomicI64; 2],
+    /// The last request sent: a probe is used once this reaches it.
+    sent_ms: [AtomicI64; 2],
 }
 
 impl Default for Health {
@@ -45,6 +51,7 @@ impl Default for Health {
             est: [AtomicU64::new(NONE), AtomicU64::new(NONE)],
             sampled_ms: Default::default(),
             probe_ms: Default::default(),
+            sent_ms: Default::default(),
         }
     }
 }
@@ -105,8 +112,27 @@ impl Health {
 
     /// Whether an upstream without a fresh estimate may be probed now.
     pub fn probe_due(&self, stream: bool, now_ms: i64) -> bool {
-        let at = self.probe_ms[stream as usize].load(Ordering::Relaxed);
-        at == 0 || now_ms - at > PROBE_EVERY_MS
+        self.due(stream, self.probe_ms[stream as usize].load(Ordering::Relaxed), now_ms)
+    }
+
+    fn due(&self, stream: bool, at: i64, now_ms: i64) -> bool {
+        at == 0
+            || now_ms - at > PROBE_EVERY_MS
+            || (self.sent_ms[stream as usize].load(Ordering::Relaxed) < at && now_ms - at > PROBE_GRACE_MS)
+    }
+
+    /// A request is going out to the upstream.
+    pub fn sent(&self, stream: bool, now_ms: i64) {
+        self.sent_ms[stream as usize].store(now_ms, Ordering::Relaxed);
+    }
+
+    /// A 4xx answer, which is no latency sample. The next probe waits as long
+    /// as an estimate would last, so an upstream that refuses every request
+    /// (wrong key, unknown model) is not put first every ten seconds.
+    pub fn refused(&self, stream: bool, now_ms: i64) {
+        let at = now_ms + FRESH_MS - PROBE_EVERY_MS;
+        self.probe_ms[stream as usize].store(at, Ordering::Relaxed);
+        self.sent_ms[stream as usize].store(at, Ordering::Relaxed);
     }
 
     /// Take the probe that is due: false when another request took it first,
@@ -114,8 +140,7 @@ impl Health {
     pub fn probed(&self, stream: bool, now_ms: i64) -> bool {
         let slot = &self.probe_ms[stream as usize];
         let at = slot.load(Ordering::Relaxed);
-        (at == 0 || now_ms - at > PROBE_EVERY_MS)
-            && slot.compare_exchange(at, now_ms, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+        self.due(stream, at, now_ms) && slot.compare_exchange(at, now_ms, Ordering::Relaxed, Ordering::Relaxed).is_ok()
     }
 }
 
@@ -189,9 +214,33 @@ mod tests {
         assert!(h.probe_due(false, now));
         assert!(h.probed(false, now));
         assert!(!h.probed(false, now), "taken once");
+        h.sent(false, now);
         assert!(!h.probe_due(false, now + PROBE_EVERY_MS));
         assert!(h.probe_due(true, now), "per class");
         assert!(h.probe_due(false, now + PROBE_EVERY_MS + 1));
+    }
+
+    #[test]
+    fn a_probe_never_sent_is_given_to_another_request() {
+        let h = Health::default();
+        let now = 1_000_000;
+        assert!(h.probed(false, now));
+        assert!(!h.probe_due(false, now + PROBE_GRACE_MS), "still time to send it");
+        assert!(h.probed(false, now + PROBE_GRACE_MS + 1));
+        h.sent(false, now + PROBE_GRACE_MS + 2);
+        assert!(!h.probe_due(false, now + PROBE_GRACE_MS + 5_000), "sent: the usual wait");
+    }
+
+    #[test]
+    fn a_refusal_delays_the_next_probe() {
+        let h = Health::default();
+        let now = 1_000_000;
+        assert!(h.probed(false, now));
+        h.sent(false, now);
+        h.refused(false, now + 50);
+        assert!(!h.probe_due(false, now + 50 + FRESH_MS));
+        assert!(h.probe_due(false, now + 51 + FRESH_MS));
+        assert!(h.probe_due(true, now), "per class");
     }
 
     #[test]
