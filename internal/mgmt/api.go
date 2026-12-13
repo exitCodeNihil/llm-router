@@ -49,6 +49,9 @@ type Server struct {
 	// UsageRetentionMonths is how many months of individual requests are
 	// kept (usage.Retention.RawMonths), for the console to say so. 0 = for ever.
 	UsageRetentionMonths int
+	// AllowCustomKeys lets an admin create a key with a value they supply
+	// (LLMR_ALLOW_CUSTOM_KEYS).
+	AllowCustomKeys bool
 
 	rtMu  sync.Mutex
 	rt    workspace.Runtime
@@ -265,6 +268,8 @@ func (m *Server) me(w http.ResponseWriter, r *http.Request) {
 		"ide_origin": m.IDEOrigin,
 		// How long individual requests are kept; 0 = for ever.
 		"usage_retention_months": m.UsageRetentionMonths,
+		// Whether this caller may create a key with a value they supply.
+		"custom_keys": m.AllowCustomKeys && c.IsAdmin,
 	})
 }
 
@@ -775,6 +780,8 @@ func (m *Server) createKey(w http.ResponseWriter, r *http.Request) {
 		TPMLimit      *int       `json:"tpm_limit"`
 		ExpiresAt     *time.Time `json:"expires_at"`
 		Tags          []string   `json:"tags"`
+		// Key is a value to use in place of a generated one.
+		Key string `json:"key"`
 	}](w, r)
 	if !ok {
 		return
@@ -804,16 +811,43 @@ func (m *Server) createKey(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusForbidden, "budgets and rate limits on keys are set by an admin")
 		return
 	}
-	secret, hash, prefix := auth.GenerateKey()
+	secret, hash, prefix := req.Key, [32]byte{}, ""
+	if secret == "" {
+		secret, hash, prefix = auth.GenerateKey()
+	} else {
+		// Only an admin: whether a value is taken tells who asks that it is
+		// somebody's key.
+		if !m.AllowCustomKeys {
+			httpError(w, http.StatusForbidden, "custom key values are off: set LLMR_ALLOW_CUSTOM_KEYS=true to allow them")
+			return
+		}
+		if !c.IsAdmin {
+			httpError(w, http.StatusForbidden, "only an admin can create a key with a custom value")
+			return
+		}
+		var err error
+		if hash, prefix, err = auth.CustomKey(secret); err != nil {
+			httpError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
 	id := store.NewID()
-	_, err := m.Store.Pool.Exec(r.Context(), `
+	// A value still accepted for a rotated key is taken too. Generated values
+	// never collide, so the WHERE only ever refuses a custom one.
+	tag, err := m.Store.Pool.Exec(r.Context(), `
 		INSERT INTO api_keys (id, key_hash, key_prefix, name, user_id, team_id, allowed_models,
 			budget_usd, budget_period, rpm_limit, tpm_limit, expires_at, tags)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+		SELECT $1,$2::bytea,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13
+		WHERE NOT EXISTS (SELECT 1 FROM api_key_old_hashes WHERE key_hash=$2::bytea AND expires_at > now())
+		ON CONFLICT (key_hash) DO NOTHING`,
 		id, hash[:], prefix, req.Name, req.UserID, req.TeamID, req.AllowedModels,
 		req.BudgetUSD, req.BudgetPeriod, req.RPMLimit, req.TPMLimit, req.ExpiresAt, req.Tags)
 	if err != nil {
 		httpError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if tag.RowsAffected() == 0 {
+		httpError(w, http.StatusConflict, "a key with this value already exists")
 		return
 	}
 	auditTarget(r, "key", id.String())

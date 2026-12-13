@@ -230,7 +230,7 @@ func run() error {
 		Snapshots: holder, Live: live, NodeStore: nodeStore, HTTP: httpm, Events: events, Recorder: recorder, Telemetry: exporter,
 		Gateway: gw, Version: version, Started: time.Now(), IDEOrigin: cfg.IDEOrigin,
 		UsageRetentionMonths: cfg.UsageRetentionMonths, Audit: auditRec, TrustedProxies: cfg.TrustedProxies,
-		CookieDomain: cfg.CookieDomain}
+		CookieDomain: cfg.CookieDomain, AllowCustomKeys: cfg.AllowCustomKeys}
 	mg.Register(mux)
 	go mg.SyncWorkspaceModels(ctx)
 

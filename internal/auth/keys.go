@@ -5,8 +5,8 @@ package auth
 import (
 	"crypto/rand"
 	"crypto/sha256"
+	"errors"
 	"math/big"
-	"strings"
 	"time"
 
 	"github.com/exitcodenihil/llm-router/internal/snapshot"
@@ -77,12 +77,32 @@ func GenerateKey() (secret string, hash [32]byte, display string) {
 	return secret, sha256.Sum256([]byte(secret)), secret[:13]
 }
 
-// ResolveKey looks up a bearer secret in the snapshot. Returns nil if unknown,
-// disabled (not in snapshot), or expired.
-func ResolveKey(s *snapshot.Snapshot, secret string) *Identity {
-	if !strings.HasPrefix(secret, KeyPrefix) {
-		return nil
+// Custom key values are stored as an unsalted hash like generated ones, so a
+// short one could be guessed; the upper bound keeps it a sane header value.
+const (
+	CustomKeyMinLen = 20
+	CustomKeyMaxLen = 256
+)
+
+// CustomKey checks a key value an admin supplies in place of a generated one
+// and returns its hash and display prefix. The prefix shows at most a quarter
+// of the value, since nothing says how much of it is random.
+func CustomKey(secret string) (hash [32]byte, display string, err error) {
+	if len(secret) < CustomKeyMinLen || len(secret) > CustomKeyMaxLen {
+		return hash, "", errors.New("key must be 20 to 256 characters")
 	}
+	for i := 0; i < len(secret); i++ {
+		if c := secret[i]; c <= ' ' || c > '~' {
+			return hash, "", errors.New("key must be printable ASCII without spaces")
+		}
+	}
+	return sha256.Sum256([]byte(secret)), secret[:min(8, len(secret)/4)], nil
+}
+
+// ResolveKey looks up a bearer secret in the snapshot. Returns nil if unknown,
+// disabled (not in snapshot), or expired. The secret need not carry KeyPrefix:
+// a key created with a custom value has whatever form its old platform gave it.
+func ResolveKey(s *snapshot.Snapshot, secret string) *Identity {
 	h := sha256.Sum256([]byte(secret))
 	k := s.KeysByHash[h]
 	if k == nil {

@@ -258,6 +258,7 @@ For llm-router itself (the gateways have [their own](#gateways)):
 | `LLMR_LOG_FORMAT` | `text` (default) or `json`, one object per line |
 | `LLMR_USAGE_RETENTION_MONTHS` | Months of individual requests to keep, besides the current one; older months are deleted. `0` (default) keeps them for ever; otherwise at least 2. See [Usage data](#usage-data) |
 | `LLMR_USAGE_CLIENT_IP` | `true` stores each request's client address with its usage row: the connecting address, or what a proxy in `LLMR_TRUSTED_PROXIES` forwarded for. For a gateway's requests it is the address the gateway reports. Default `false`: the address is personal data. Daily and hourly totals never hold it |
+| `LLMR_ALLOW_CUSTOM_KEYS` | `true` lets an admin create an API key with a value they supply instead of a generated one, to move clients from another platform without new keys. Default `false`. See [Keys from another platform](access.md#keys-from-another-platform) |
 | `LLMR_ROLLUP_RETENTION_MONTHS` | Months of daily totals and per-day spend to keep. `0` (default) keeps them for ever; otherwise at least 3 |
 | `LLMR_TELEMETRY_CONCURRENCY` | Batches sent at once to each [telemetry destination](observability.md#delivery), 1 to 16. Default `4` |
 | `LLMR_TELEMETRY_DRAIN` | How long a shutdown keeps delivering queued telemetry, up to `5m`. Default `20s`; keep the pod's termination grace period above it plus 15 seconds |

@@ -28,6 +28,12 @@ trustedProxies: []
 # address is only right with trustedProxies set.
 usageClientIP: false
 
+# Let an admin create an API key with a value they supply instead of a
+# generated one (LLMR_ALLOW_CUSTOM_KEYS), to move clients over from another
+# platform without handing out new keys. Off by default: turn it off again
+# once the move is done.
+allowCustomKeys: false
+
 databaseUrl: ""      # postgres://user:pass@host:5432/db — or use existingSecret
 adminToken: ""
 encryptionKey: ""

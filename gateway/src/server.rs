@@ -515,20 +515,18 @@ fn authenticate(cfg: &Config, h: &HeaderMap) -> Result<(Caller, Inbound), Respon
             },
         },
     };
-    let caller = if !token.starts_with("llmr_") && token.bytes().filter(|&b| b == b'.').count() == 2 {
-        Some(Caller::Token(token.to_string()))
-    } else {
-        token
-            .starts_with("llmr_")
-            .then(|| {
-                let digest = ring::digest::digest(&ring::digest::SHA256, token.as_bytes());
-                let mut hash = [0u8; 32];
-                hash.copy_from_slice(digest.as_ref());
-                cfg.keys.get(&hash).cloned()
-            })
-            .flatten()
-            .filter(|k| k.expires_at == 0 || now_ms() / 1000 <= k.expires_at)
-            .map(Caller::Key)
+    // A key first, whatever its form: one created with a custom value has no
+    // llmr_ prefix and may even look like an identity token.
+    let digest = ring::digest::digest(&ring::digest::SHA256, token.as_bytes());
+    let mut hash = [0u8; 32];
+    hash.copy_from_slice(digest.as_ref());
+    let key = cfg.keys.get(&hash).filter(|k| k.expires_at == 0 || now_ms() / 1000 <= k.expires_at);
+    let caller = match key {
+        Some(k) => Some(Caller::Key(k.clone())),
+        None if !token.starts_with("llmr_") && token.bytes().filter(|&b| b == b'.').count() == 2 => {
+            Some(Caller::Token(token.to_string()))
+        }
+        None => None,
     };
     let Some(caller) = caller else { return Err(auth_error("invalid API key")) };
     let inbound = Inbound {

@@ -111,10 +111,10 @@ func (g *Server) authenticate(next http.Handler) http.Handler {
 			return
 		}
 
-		var id *auth.Identity
-		if strings.HasPrefix(token, auth.KeyPrefix) {
-			id = auth.ResolveKey(snap, token)
-		} else if g.CloudAuth != nil && strings.Count(token, ".") == 2 {
+		// A key first, whatever its form: one created with a custom value has
+		// no llmr_ prefix and may even look like an identity token.
+		id := auth.ResolveKey(snap, token)
+		if id == nil && !strings.HasPrefix(token, auth.KeyPrefix) && g.CloudAuth != nil && strings.Count(token, ".") == 2 {
 			var err error
 			id, err = g.CloudAuth(r.Context(), snap, token)
 			if err != nil {
