@@ -3,6 +3,7 @@ package gateway
 import (
 	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -185,6 +186,64 @@ func TestFailover(t *testing.T) {
 	}
 	if len(cw.events) != 1 || cw.events[0].DeploymentID != "dep-backup" {
 		t.Fatalf("expected backup deployment in event, got %+v", cw.events)
+	}
+}
+
+// With pass-through the credential is the caller's: a 401 or 403 is theirs to
+// see, and their 429 moves on without cooling the backend for others.
+func TestRetryable(t *testing.T) {
+	type rc struct{ retry, cool bool }
+	for _, c := range []struct {
+		status           int
+		own, passthrough rc
+	}{
+		{500, rc{true, true}, rc{true, true}}, {503, rc{true, true}, rc{true, true}},
+		{404, rc{true, true}, rc{true, true}}, {429, rc{true, true}, rc{true, false}},
+		{401, rc{true, true}, rc{false, false}}, {403, rc{true, true}, rc{false, false}},
+		{400, rc{}, rc{}}, {422, rc{}, rc{}}, {200, rc{}, rc{}},
+	} {
+		if r, cool := retryable(c.status, false); (rc{r, cool}) != c.own {
+			t.Errorf("%d: retry %t cool %t", c.status, r, cool)
+		}
+		if r, cool := retryable(c.status, true); (rc{r, cool}) != c.passthrough {
+			t.Errorf("%d with pass-through: retry %t cool %t", c.status, r, cool)
+		}
+	}
+}
+
+// A backend with a wrong credential or model name (401, 403, 404) is passed
+// over like a failing one and cooled down; a 400 is the client's to see, and
+// so is the refusal of a model's only backend.
+func TestFailoverOnBackendRefusal(t *testing.T) {
+	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"usage":{"prompt_tokens":1,"completion_tokens":1}}`))
+	}))
+	defer good.Close()
+	for _, c := range []struct{ status, want int }{{401, 200}, {403, 200}, {404, 200}, {400, 400}, {422, 422}} {
+		name := fmt.Sprintf("m-%d", c.status)
+		bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(c.status)
+		}))
+		first := stubDeployment(bad.URL, name, name+"-primary", 0)
+		alone := stubDeployment(bad.URL, name+"-alone", name+"-alone", 0)
+		g, cw, key := newTestServer(t, map[string][]*snapshot.Deployment{
+			name:            {first, stubDeployment(good.URL, name, name+"-backup", 1)},
+			name + "-alone": {alone},
+		})
+		rec := doReq(t, g, key, `{"model":"`+name+`","messages":[]}`)
+		if rec.Code != c.want {
+			t.Errorf("%s: status %d, want %d", name, rec.Code, c.want)
+		}
+		if moved := c.want == 200; moved != (cw.events[0].DeploymentID == "dep-"+name+"-backup") {
+			t.Errorf("%s: served by %s", name, cw.events[0].DeploymentID)
+		}
+		if cooled := c.want == 200; cooled != upstreamHealth.cooling(first.ID, time.Now()) {
+			t.Errorf("%s: cooling = %t, want %t", name, !cooled, cooled)
+		}
+		if rec := doReq(t, g, key, `{"model":"`+name+`-alone","messages":[]}`); rec.Code != c.status {
+			t.Errorf("%s alone: status %d, want the backend's %d", name, rec.Code, c.status)
+		}
+		bad.Close()
 	}
 }
 
