@@ -773,7 +773,7 @@ function OnErrorForm({ model, routing, onClose }: { model: string; routing: Mode
       <VStack gap={4}>
         <Switch
           label="Try the next backend"
-          description="On a connection error, timeout, 429 or 5xx before anything has streamed."
+          description="On a connection error, timeout, 429 or 5xx before anything has streamed, and on 401, 403 or 404, which mean a wrong credential or model name on that backend."
           value={failover}
           onChange={setFailover}
         />

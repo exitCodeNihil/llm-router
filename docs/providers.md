@@ -62,6 +62,13 @@ A request moves to the next tier only after every backend in the current tier ha
 on at a connection error, 429 or 5xx before anything has streamed, and skips a failing backend for
 30 s, doubling to 5 min. A backend in cooldown is tried last.
 
+It also moves on at a 401, 403 or 404. The gateway chose that backend's credential and model name,
+so these mean the backend is set up wrong, not that the client's request is. The client gets such
+an answer only when no other backend is left. The [pass-through](clients.md) mode differs: there the
+credential is the caller's own, so a 401 or 403 is returned to them, and their 429 does not put the
+backend in cooldown for others. Any other 4xx (a 400 for a bad request, for example) is returned as
+it is.
+
 **On error** (the card's **Change** button) sets two more things:
 
 - **Try the next backend**: on by default. When off, the first backend's error is returned.

@@ -321,6 +321,42 @@ async fn in_flight_is_given_back_on_every_path() {
     }
 }
 
+// A backend with a wrong credential or model name is passed over like a
+// failing one, and skipped while it cools down; a 400 is the client's to see,
+// and so is the refusal of a model's only backend.
+#[tokio::test]
+async fn a_backend_refusal_moves_on_to_the_next_backend() {
+    let (ok, ok_hits) = upstream(Up::Status(200)).await;
+    let n = "refusal";
+    for status in [401, 403, 404] {
+        let (bad, bad_hits) = upstream(Up::Status(status)).await;
+        let (model, alone) = (format!("m{status}"), format!("alone{status}"));
+        let addr = gateway(
+            n,
+            json!({}),
+            &[
+                (model.as_str(), &[backend(&bad), backend(&ok)], Value::Null),
+                (alone.as_str(), &[backend(&bad)], Value::Null),
+            ],
+        )
+        .await;
+        let before = ok_hits.load(Ordering::Relaxed);
+        let (code, head, body) = send(addr, chat(n, &model, false)).await;
+        assert_eq!(code, 200, "{status}: {body}");
+        assert_eq!(header(&head, "x-llmr-attempts"), Some("2"), "{status}");
+        // cooling: the next request does not try it
+        let (code, head, _) = send(addr, chat(n, &model, false)).await;
+        assert_eq!((code, header(&head, "x-llmr-attempts")), (200, Some("1")), "{status}");
+        assert_eq!((bad_hits.load(Ordering::Relaxed), ok_hits.load(Ordering::Relaxed) - before), (1, 2), "{status}");
+        let (code, _, _) = send(addr, chat(n, &alone, false)).await;
+        assert_eq!(code, status, "the only backend's answer");
+    }
+    let (bad, _) = upstream(Up::Status(400)).await;
+    let addr = gateway(n, json!({}), &[("m400", &[backend(&bad), backend(&ok)], Value::Null)]).await;
+    let (code, head, _) = send(addr, chat(n, "m400", false)).await;
+    assert_eq!((code, header(&head, "x-llmr-attempts")), (400, Some("1")));
+}
+
 // Vector 10: with failover off the first answer is the client's; with a cap
 // of two attempts the second is.
 #[tokio::test]

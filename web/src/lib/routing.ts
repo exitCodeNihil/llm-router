@@ -128,5 +128,5 @@ export function onErrorLine(routing: ModelRouting): string {
   if (!routing.failover) return "On error: return the error (no failover)";
   const capped = routing.max_attempts != null && routing.max_attempts > 0;
   const cap = capped ? `, at most ${routing.max_attempts} backend${routing.max_attempts === 1 ? "" : "s"}` : "";
-  return `On error: try the next backend (429, 5xx, timeout)${cap}`;
+  return `On error: try the next backend (429, 5xx, timeout, 401, 403, 404)${cap}`;
 }

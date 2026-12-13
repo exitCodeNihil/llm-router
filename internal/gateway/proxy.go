@@ -444,10 +444,8 @@ func tryInOrder(ctx context.Context, deployments []*snapshot.Deployment, rt snap
 			st.refused(stream, now)
 		}
 		res.Body = &attemptBody{ReadCloser: res.Body, cancel: cancel, st: st}
-		if res.StatusCode == http.StatusTooManyRequests || res.StatusCode >= 500 {
-			// A pass-through 429 is the caller's own plan quota, not a sick backend:
-			// cooling the shared row would mark it down for every other subscriber.
-			if res.StatusCode >= 500 || d.Provider.AuthMode != "oauth_passthrough" {
+		if retry, cool := retryable(res.StatusCode, d.Provider.AuthMode == "oauth_passthrough"); retry {
+			if cool {
 				upstreamHealth.fail(d.ID, retryAfter(res), time.Now())
 			}
 			if !final {
@@ -465,6 +463,24 @@ func tryInOrder(ctx context.Context, deployments []*snapshot.Deployment, rt snap
 		return nil, nil, attempts, nil
 	}
 	return nil, nil, attempts, lastBuildErr
+}
+
+// retryable reports whether an upstream's answer sends the request on to the
+// next backend, and whether it also cools the backend down. 401, 403 and 404
+// are the backend's own fault here, a wrong credential or model name, since
+// the gateway chose both. With pass-through the credential is the caller's:
+// a 401 or 403 is theirs to see, and their 429 is their own plan's quota, so
+// cooling the shared row would mark it down for every other subscriber.
+func retryable(status int, passthrough bool) (retry, cool bool) {
+	switch {
+	case status >= 500, status == http.StatusNotFound:
+		return true, true
+	case status == http.StatusTooManyRequests:
+		return true, !passthrough
+	case status == http.StatusUnauthorized, status == http.StatusForbidden:
+		return !passthrough, !passthrough
+	}
+	return false, false
 }
 
 // attemptBody takes an upstream attempt off its backend's in-flight count,

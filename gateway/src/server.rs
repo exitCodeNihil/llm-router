@@ -1049,6 +1049,21 @@ enum Outcome {
     BadBody(String),
 }
 
+/// Whether an upstream's answer sends the request on to the next backend, and
+/// whether it also cools the backend down. 401, 403 and 404 are the backend's
+/// own fault here, a wrong credential or model name, since the gateway chose
+/// both. With pass-through the credential is the caller's: a 401 or 403 is
+/// theirs to see, and their 429 is their own plan's limit, so cooling the
+/// shared row would mark it down for everyone.
+fn retryable(status: u16, passthrough: bool) -> (bool, bool) {
+    match status {
+        500.. | 404 => (true, true),
+        429 => (true, !passthrough),
+        401 | 403 => (!passthrough, !passthrough),
+        _ => (false, false),
+    }
+}
+
 /// The order a request tries its model's deployments in.
 fn order_for(r: &crate::config::Resolved, stream: bool) -> Order<'_, Arc<Deployment>> {
     // The base order draws nothing: no need to seed from the thread's RNG.
@@ -1142,10 +1157,9 @@ async fn try_deployments(
         } else if s < 500 && s != 429 {
             d.health.refused(stream, now_ms());
         }
-        if s == 429 || s >= 500 {
-            // A pass-through 429 is the caller's own plan limit, not a sick
-            // upstream: cooling the shared row would mark it down for everyone.
-            if s >= 500 || d.provider.auth_mode != AuthMode::OAuthPassthrough {
+        let (retry, cool) = retryable(s, d.provider.auth_mode == AuthMode::OAuthPassthrough);
+        if retry {
+            if cool {
                 d.health.fail(retry_after(resp.headers()));
             }
             if !last {
@@ -1232,6 +1246,24 @@ fn not_found() -> Response<Body> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn answers_that_move_on_to_the_next_backend() {
+        for (status, own, passthrough) in [
+            (500, (true, true), (true, true)),
+            (503, (true, true), (true, true)),
+            (404, (true, true), (true, true)),
+            (429, (true, true), (true, false)),
+            (401, (true, true), (false, false)),
+            (403, (true, true), (false, false)),
+            (400, (false, false), (false, false)),
+            (422, (false, false), (false, false)),
+            (200, (false, false), (false, false)),
+        ] {
+            assert_eq!(retryable(status, false), own, "{status}");
+            assert_eq!(retryable(status, true), passthrough, "{status} with pass-through");
+        }
+    }
 
     fn sp(body: &str, upstream: &str, inject: bool) -> String {
         let b = Bytes::from(body.to_string());
