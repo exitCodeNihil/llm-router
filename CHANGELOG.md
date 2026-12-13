@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.4.3](https://github.com/exitCodeNihil/llm-router/compare/v0.4.2...v0.4.3) (2026-12-13)
+
+
+### Features
+
+* API keys with a custom value behind LLMR_ALLOW_CUSTOM_KEYS ([#32](https://github.com/exitCodeNihil/llm-router/issues/32)) ([5edb495](https://github.com/exitCodeNihil/llm-router/commit/5edb49576c6550dce10b131790c328ba98be0e40))
+
+
+### Bug Fixes
+
+* fail over when a backend answers 401, 403 or 404 ([#33](https://github.com/exitCodeNihil/llm-router/issues/33)) ([63097f4](https://github.com/exitCodeNihil/llm-router/commit/63097f4d7feb6d8003a13ee20429f901107c70bc))
+* fastest probe waits, dev database check and dashboard row keys ([#30](https://github.com/exitCodeNihil/llm-router/issues/30)) ([c7dcbe3](https://github.com/exitCodeNihil/llm-router/commit/c7dcbe3f23441b0e282375c8d639fd327e9c9758))
+
 ## [0.4.2](https://github.com/exitCodeNihil/llm-router/compare/v0.4.1...v0.4.2) (2026-12-11)
 
 
