@@ -93,10 +93,18 @@ async fn upstream(reply: Reply) -> (String, Arc<AtomicUsize>) {
     (url, hits)
 }
 
-/// A base URL nothing listens on.
+/// A base URL where every request fails: connections are closed unanswered.
+/// The port stays taken, since a freed one can go to another test's listener,
+/// whose answer would then be this upstream's.
 async fn dead_upstream() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    format!("http://{}", listener.local_addr().unwrap())
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((conn, _)) = listener.accept().await {
+            drop(conn)
+        }
+    });
+    url
 }
 
 /// A gateway serving `model` from these deployments, in order: (base URL,
